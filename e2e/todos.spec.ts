@@ -65,6 +65,31 @@ test('a due date is stored, and overdue only while the todo is open', async ({ p
   await expect(overdue).toHaveCount(0)
 })
 
+test('a todo with a due date is shown on that day in the calendar', async ({ page, title }) => {
+  // The 15th of next month by the browser's clock, which the calendar also uses.
+  const dueDate = await page.evaluate(() => {
+    const now = new Date()
+    // Date turns month 12 into January of the next year.
+    const next = new Date(now.getFullYear(), now.getMonth() + 1, 1)
+    return `${next.getFullYear()}-${String(next.getMonth() + 1).padStart(2, '0')}-15`
+  })
+
+  await page.getByLabel('New todo').fill(title)
+  await page.getByLabel('Due date').fill(dueDate)
+  await page.getByRole('button', { name: 'Add', exact: true }).click()
+  const checkbox = page.getByRole('checkbox', { name: title })
+  await expect(checkbox).toBeVisible()
+
+  // After a reload the todo comes from the API.
+  await page.reload()
+  await page.getByRole('button', { name: 'Calendar', exact: true }).click()
+  await page.getByRole('button', { name: 'Next month', exact: true }).click()
+  await expect(page.getByRole('list', { name: `Due ${dueDate}`, exact: true })).toContainText(title)
+
+  await page.getByRole('button', { name: 'List', exact: true }).click()
+  await expect(checkbox).toBeVisible()
+})
+
 test('a completed todo is archived and can be reopened', async ({ page, request, title }) => {
   const created = await request.post('/api/todos', { data: { title } })
   expect(created.status()).toBe(201)
