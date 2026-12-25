@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -83,6 +84,7 @@ type RepoRun struct {
 	Summary  string  `json:"summary,omitempty"`
 	Commit   string  `json:"commit,omitempty"`
 	PR       string  `json:"pr,omitempty"`
+	Outcome  Outcome `json:"outcome"`
 
 	Fix   string   `json:"fix,omitempty"`   // what a system test or review found, not handled yet
 	Reply string   `json:"reply,omitempty"` // why the agent changed nothing for the last Fix
@@ -102,6 +104,11 @@ type Run struct {
 	Tested      []string          `json:"tested,omitempty"` // system tests that passed
 	Branch      string            `json:"branch,omitempty"`
 	Repos       []*RepoRun        `json:"repos,omitempty"`
+
+	Records
+	Stop     *Stop `json:"stop,omitempty"`     // why it is not continuing
+	Queued   bool  `json:"queued,omitempty"`   // waiting for other issues; means nothing when nobody is working on it
+	Failures int   `json:"failures,omitempty"` // of agents in this stage, in a row, while nobody was watching
 }
 
 // blocked is a failure of the work itself, reported on the issue. Other errors, such as no network, are only
@@ -111,14 +118,37 @@ type blocked struct{ err error }
 func (b blocked) Error() string { return b.err.Error() }
 func (b blocked) Unwrap() error { return b.err }
 
+// needsPerson is something only a person can change, but no failure of the work. public is what to say on the issue
+// when nobody is watching. It is empty when the error is about this machine.
+type needsPerson struct {
+	err    error
+	public string
+}
+
+func (n needsPerson) Error() string { return n.err.Error() }
+func (n needsPerson) Unwrap() error { return n.err }
+
+// askPerson is a needsPerson that can be posted as it is.
+func askPerson(format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	return needsPerson{err, err.Error()}
+}
+
 // errCheckFailed means the check ran and did not pass.
 var errCheckFailed = errors.New("the check failed")
 
 type factory struct {
 	w    *Workspace
 	run  *Run
-	dir  string // .devtool/factory/<issue>
-	slug string // this repository on GitHub
+	dir  string     // .devtool/factory/<issue>
+	slug string     // this repository on GitHub
+	mu   sync.Mutex // guards run while repositories are built at the same time
+	out  io.Writer
+
+	// Set by watch.
+	unattended bool
+	place      func(ctx context.Context) error // waits until this issue may be worked on; nil when it always may
+	idle       io.Writer                       // replaces out in stages that only wait
 
 	// Replaced in tests.
 	gh     func(ctx context.Context, stdin string, args ...string) (string, error)
@@ -129,7 +159,7 @@ type factory struct {
 
 func factoryCommand(w *Workspace) *cobra.Command {
 	cmd := &cobra.Command{Use: "factory", Short: "Turn an approved issue into linked pull requests"}
-	cmd.AddCommand(&cobra.Command{
+	cmd.AddCommand(watchCommand(w), factoryStatusCommand(w), &cobra.Command{
 		Use:   "setup",
 		Short: "Create the labels the factory uses",
 		Args:  cobra.NoArgs,
@@ -179,19 +209,18 @@ func openFactory(w *Workspace, issue int) (*factory, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	f := &factory{w: w, slug: slug, gh: ghCommand, verify: w.verify,
-		dir: filepath.Join(w.Root, ".devtool", "factory", strconv.Itoa(issue))}
+	f := &factory{w: w, slug: slug, gh: ghCommand, verify: w.verify, out: os.Stdout,
+		dir: filepath.Join(w.factoryDir(), strconv.Itoa(issue))}
 	f.agent, f.check = f.runAgent, f.runCheck
 	if err := os.MkdirAll(f.dir, 0o755); err != nil {
 		return nil, nil, err
 	}
-	lock, err := os.OpenFile(filepath.Join(f.dir, "lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	lock, err := tryLock(filepath.Join(f.dir, "lock"))
 	if err != nil {
 		return nil, nil, err
 	}
-	if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) != nil {
-		lock.Close()
-		return nil, nil, fmt.Errorf("issue %d is already being worked on", issue)
+	if lock == nil {
+		return nil, nil, fmt.Errorf("issue %d is %w", issue, errBusy)
 	}
 	f.run = &Run{Stage: stagePlan, Issue: Issue{Number: issue}}
 	data, err := os.ReadFile(f.runFile())
@@ -209,7 +238,13 @@ func openFactory(w *Workspace, issue int) (*factory, func(), error) {
 
 func (f *factory) runFile() string { return filepath.Join(f.dir, "run.json") }
 
-func (f *factory) save() error {
+func (f *factory) save() error { return f.change(func() {}) }
+
+// change updates the run and saves it.
+func (f *factory) change(do func()) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	do()
 	data, err := json.MarshalIndent(f.run, "", "  ")
 	if err != nil {
 		return err
@@ -222,8 +257,7 @@ func (f *factory) save() error {
 }
 
 func (f *factory) enter(stage string) error {
-	f.run.Stage = stage
-	return f.save()
+	return f.change(func() { f.run.Stage, f.run.Stop, f.run.Failures = stage, nil, 0 })
 }
 
 // work runs stages until the issue is done or needs a person.
@@ -233,36 +267,81 @@ func (f *factory) work(ctx context.Context) error {
 		stageVerify: f.verifySystem, stageReview: f.review, stagePublish: f.publish, stageMerge: f.awaitMerge,
 	}
 	for f.run.Stage != stageDone {
-		stage, ok := stages[f.run.Stage]
+		current := f.run.Stage
+		stage, ok := stages[current]
 		if !ok {
-			return fmt.Errorf("%s has an unknown stage %q", f.runFile(), f.run.Stage)
+			return fmt.Errorf("%s has an unknown stage %q", f.runFile(), current)
 		}
-		if f.run.Stage != stagePlan && f.run.Stage != stageMerge {
-			if err := f.checkUnchanged(ctx); err != nil {
-				return err
+		waiting := current == stageApproval || current == stageMerge
+		if waiting && f.idle != nil {
+			f.out = f.idle
+		}
+		if f.place != nil && !waiting {
+			if err := f.place(ctx); err != nil {
+				return errStopped
 			}
 		}
+		if current != stagePlan && current != stageMerge {
+			if err := f.checkUnchanged(ctx); err != nil {
+				return f.stopped(ctx, err)
+			}
+		}
+		started := time.Now()
 		wait, err := stage(ctx)
-		if ctx.Err() != nil {
-			return errStopped
+		if !waiting {
+			err = errors.Join(err, f.change(func() { f.run.worked(current, time.Since(started)) }))
 		}
 		if err != nil {
-			var b blocked
-			if errors.As(err, &b) {
-				f.reportBlocked(ctx, b)
-			}
-			return err
+			return f.stopped(ctx, err)
 		}
 		if wait {
+			if f.run.Stop != nil {
+				return f.change(func() { f.run.Stop = nil })
+			}
 			return nil
 		}
 	}
-	fmt.Printf("Issue %d is done.\n", f.run.Issue.Number)
+	f.printf("Issue %d is done.\n", f.run.Issue.Number)
 	return nil
 }
 
+// stopped records why the run does not continue, and tells the issue when a person has to act.
+func (f *factory) stopped(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return errStopped
+	}
+	stop := &Stop{Reason: firstLine(err.Error())}
+	var b blocked
+	var n needsPerson
+	switch {
+	case errors.As(err, &b):
+		stop.Reason, stop.Blocked = firstLine(b.Error()), true
+		stop.Posted = f.reportBlocked(ctx, stop.Reason)
+	case errors.As(err, &n):
+		stop.NeedsPerson = true
+		if last := f.run.Stop; last != nil && last.Reason == stop.Reason && last.Posted {
+			stop.Posted = true
+		} else if f.unattended && n.public != "" {
+			_, postErr := f.comment(ctx, "The factory needs you to continue.\n\n> "+firstLine(n.public))
+			stop.Posted = postErr == nil
+		}
+	}
+	return errors.Join(err, f.change(func() { f.run.Stop = stop }))
+}
+
+// printf prints whole lines, so that watch can put the issue in front of them.
+func (f *factory) printf(format string, args ...any) { fmt.Fprintf(f.out, format, args...) }
+
 func (f *factory) say(format string, args ...any) {
-	fmt.Println(titleStyle.Render(fmt.Sprintf(format, args...)))
+	f.printf("%s\n", titleStyle.Render(fmt.Sprintf(format, args...)))
+}
+
+// thenRun is what to do after acting on something; watch notices by itself.
+func (f *factory) thenRun(text string) string {
+	if f.unattended {
+		return ""
+	}
+	return text
 }
 
 // plan takes a snapshot of the issue and has an agent plan it, with read access to main of every repository.
@@ -276,6 +355,9 @@ func (f *factory) plan(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	f.run.Issue = issue
+	if f.run.StartedAt.IsZero() {
+		f.run.StartedAt = time.Now()
+	}
 	f.say("Planning issue %d: %s", issue.Number, issue.Title)
 
 	sources, err := f.exportMain(ctx)
@@ -293,7 +375,11 @@ func (f *factory) plan(ctx context.Context) (bool, error) {
 		return false, errors.Join(err, f.save())
 	}
 	if err := f.w.validatePlan(&plan); err != nil {
-		return false, errors.Join(fmt.Errorf("the plan cannot be used: %w; run again for a new one", err), f.save())
+		return false, errors.Join(fmt.Errorf("the plan cannot be used: %w%s", err, f.thenRun("; run again for a new one")), f.save())
+	}
+	// An approval of an earlier plan does not count for this one. Without the label, a person can add it again.
+	if err := f.removeLabel(ctx, labelApproved); err != nil {
+		return false, err
 	}
 	at, err := f.comment(ctx, planComment(&plan))
 	if err != nil {
@@ -313,9 +399,9 @@ func (f *factory) exportMain(ctx context.Context) (string, error) {
 	f.run.Base = map[string]string{}
 	for name, checkout := range f.checkouts() {
 		if !isDir(checkout) {
-			return "", fmt.Errorf("%s is not cloned; run: ./devtool clone %s", name, name)
+			return "", needsPerson{err: fmt.Errorf("%s is not cloned; run: ./devtool clone %s", name, name)}
 		}
-		if err := runGit(ctx, checkout, nil, "fetch", "--quiet", "origin"); err != nil {
+		if err := f.gitLocked(ctx, name, checkout, "fetch", "--quiet", "origin"); err != nil {
 			return "", err
 		}
 		base, err := gitOutput(ctx, checkout, "rev-parse", "origin/"+defaultBranch)
@@ -370,8 +456,10 @@ func (f *factory) awaitApproval(ctx context.Context) (bool, error) {
 		return false, err
 	}
 	switch {
+	case len(f.run.Plan.Questions) > 0 && len(comments) > 0:
+		return false, f.enter(stagePlan)
 	case approved && len(f.run.Plan.Questions) > 0:
-		return true, fmt.Errorf("the plan has open questions: answer them in a comment on %s, then run again for a new plan", f.run.Issue.URL)
+		return true, askPerson("the plan has open questions: answer them in a comment on %s%s", f.run.Issue.URL, f.thenRun(", then run again for a new plan"))
 	case approved:
 		// Main may have moved on since the plan was made.
 		if _, err := f.exportMain(ctx); err != nil {
@@ -384,10 +472,10 @@ func (f *factory) awaitApproval(ctx context.Context) (bool, error) {
 	case len(comments) > 0:
 		return false, f.enter(stagePlan)
 	case len(f.run.Plan.Questions) > 0:
-		f.say("The plan has questions. Answer them in a comment, then run this again: %s", f.run.Issue.URL)
+		f.say("The plan has questions. Answer them in a comment%s: %s", f.thenRun(", then run this again"), f.run.Issue.URL)
 	default:
 		f.say("The plan is ready: %s", f.run.Issue.URL)
-		fmt.Printf("Add the label %s to approve it, or comment to change it. Then run this again.\n", labelApproved)
+		f.printf("Add the label %s to approve it, or comment to change it.%s\n", labelApproved, f.thenRun(" Then run this again."))
 	}
 	return true, nil
 }
@@ -418,46 +506,153 @@ func (f *factory) prepareRepos() error {
 	return nil
 }
 
-// build has one agent per repository make its change, in merge order, until the repository's check passes.
+// build has one agent per repository make its change until the repository's check passes. Repositories that do not
+// depend on each other are built at the same time.
 func (f *factory) build(ctx context.Context) (bool, error) {
+	waitsFor, err := f.buildOrder(ctx)
+	if err != nil {
+		return false, err
+	}
+	built := map[string]chan struct{}{}
 	for _, repo := range f.run.Repos {
-		if repo.Commit != "" && repo.Fix == "" {
-			continue
-		}
-		if repo.Fix == "" {
-			f.say("Building %s", repo.Name)
-		} else {
-			f.say("Fixing %s", repo.Name)
-		}
-		base := f.run.Base[repo.Name]
-		if !isDir(repo.Worktree) {
-			if err := runGit(ctx, repo.Main, nil, "worktree", "add", "--quiet", "-b", f.run.Branch, repo.Worktree, base); err != nil {
-				return false, err
+		built[repo.Name] = make(chan struct{})
+	}
+	errs := make([]error, len(f.run.Repos))
+	skipped := errors.New("not built")
+	var wg sync.WaitGroup
+	for i, repo := range f.run.Repos {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer close(built[repo.Name])
+			for _, name := range waitsFor[repo.Name] {
+				<-built[name]
+				for j, other := range f.run.Repos {
+					if other.Name == name && errs[j] != nil {
+						errs[i] = skipped
+						return
+					}
+				}
 			}
+			if repo.Commit == "" || repo.Fix != "" {
+				errs[i] = f.buildRepo(ctx, repo, waitsFor[repo.Name])
+			}
+		}()
+	}
+	wg.Wait() // also after a failure: what the others are doing is not wasted
+
+	// Report every repository that is blocked, but on the first line, which is all the issue gets.
+	var reasons, details []string
+	var other []error
+	for _, err := range errs {
+		var b blocked
+		switch {
+		case err == nil || err == skipped:
+		case errors.As(err, &b):
+			reasons, details = append(reasons, firstLine(b.Error())), append(details, b.Error())
+		default:
+			other = append(other, err)
 		}
-		if err := f.buildRepo(ctx, repo, base); err != nil {
-			return false, errors.Join(err, f.save())
-		}
-		if err := f.save(); err != nil {
-			return false, err
-		}
+	}
+	if len(reasons) > 0 {
+		return false, blocked{errors.New(strings.Join(reasons, "; ") + "\n\n" + strings.Join(append(details, errorText(other)), "\n\n"))}
+	}
+	if len(other) > 0 {
+		return false, errors.Join(other...)
 	}
 	return false, f.enter(stageVerify)
 }
 
-func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, base string) error {
+func errorText(errs []error) string {
+	if err := errors.Join(errs...); err != nil {
+		return err.Error()
+	}
+	return ""
+}
+
+// buildOrder says which repositories each one waits for: those merged before it that it depends on, or that depend
+// on it, directly or not. The end-to-end tests wait for everything.
+func (f *factory) buildOrder(ctx context.Context) (map[string][]string, error) {
+	direct := map[string][]string{}
+	for _, s := range f.w.Services {
+		config, err := f.config(ctx, s.Name)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range config.DependsOn {
+			if _, err := f.w.service(name); err != nil {
+				return nil, needsPerson{err: fmt.Errorf("%s: factory.json, dependsOn: %w", s.Name, err)}
+			}
+		}
+		direct[s.Name] = config.DependsOn
+	}
+	var needs func(name, other string, seen map[string]bool) bool
+	needs = func(name, other string, seen map[string]bool) bool {
+		seen[name] = true
+		for _, next := range direct[name] {
+			if next == other || !seen[next] && needs(next, other, seen) {
+				return true
+			}
+		}
+		return false
+	}
+	order := map[string][]string{}
+	for i, repo := range f.run.Repos {
+		for _, before := range f.run.Repos[:i] {
+			if repo.Name == systemTests || needs(repo.Name, before.Name, map[string]bool{}) || needs(before.Name, repo.Name, map[string]bool{}) {
+				order[repo.Name] = append(order[repo.Name], before.Name)
+			}
+		}
+	}
+	return order, nil
+}
+
+// repoConfig is factory.json, always read from main, so an agent cannot change its own check.
+type repoConfig struct {
+	Check     string
+	Docker    bool
+	DependsOn []string
+}
+
+func (f *factory) config(ctx context.Context, name string) (config repoConfig, err error) {
+	data, err := gitOutput(ctx, f.checkouts()[name], "show", f.run.Base[name]+":factory.json")
+	if err != nil {
+		return config, err
+	}
+	if err := json.Unmarshal([]byte(data), &config); err != nil {
+		return config, fmt.Errorf("%s: factory.json: %w", name, err)
+	}
+	return config, nil
+}
+
+// buildRepo builds one repository. It may read the ones it waited for; others can be changing.
+func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, waitedFor []string) error {
+	if repo.Fix == "" {
+		f.say("Building %s", repo.Name)
+	} else {
+		f.say("Fixing %s", repo.Name)
+	}
+	base := f.run.Base[repo.Name]
+	if !isDir(repo.Worktree) {
+		if err := f.gitLocked(ctx, repo.Name, repo.Main, "worktree", "add", "--quiet", "-b", f.run.Branch, repo.Worktree, base); err != nil {
+			return err
+		}
+	}
 	link, err := os.ReadFile(filepath.Join(repo.Worktree, ".git"))
 	if err != nil {
 		return err
 	}
-	prompt := f.buildPrompt(ctx, repo)
+	prompt := f.buildPrompt(ctx, repo, waitedFor)
 	if repo.Fix != "" {
 		prompt = fixPrompt(repo.Fix)
 	}
 	var problem error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
-			fmt.Printf("  Attempt %d of %d\n", attempt, maxAttempts)
+			f.printf("  %s: attempt %d of %d\n", repo.Name, attempt, maxAttempts)
+			if err := f.change(func() { f.run.Retries.Checks++ }); err != nil {
+				return err
+			}
 		}
 		var out struct{ Title, Summary string }
 		result, err := f.agent(ctx, agentJob{
@@ -465,8 +660,11 @@ func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, base string) err
 			Schema: buildSchema, Out: &out, Prompt: prompt, BudgetUSD: buildBudgetUSD,
 		})
 		if result.Session != "" {
-			repo.Session = result.Session
-			repo.CostUSD = result.CostUSD // counts the whole session
+			saveErr := f.change(func() {
+				repo.Session = result.Session
+				repo.CostUSD = result.CostUSD // counts the whole session
+			})
+			err = errors.Join(err, saveErr)
 		}
 		if err != nil {
 			return err
@@ -477,7 +675,7 @@ func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, base string) err
 		if !errors.As(problem, &b) {
 			return problem
 		}
-		fmt.Println(warnStyle.Render("  " + firstLine(problem.Error())))
+		f.printf("%s\n", warnStyle.Render("  "+repo.Name+": "+firstLine(problem.Error())))
 		prompt = "The change was not accepted. Fix the cause and answer in the same format.\n\n" + problem.Error()
 	}
 	return blocked{fmt.Errorf("%s: no working change after %d attempts: %w", repo.Name, maxAttempts, problem)}
@@ -506,15 +704,14 @@ func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, 
 			return err
 		}
 		if staged == "" { // it disagrees; the next test or review decides
-			repo.Fix, repo.Reply = "", summary
-			return nil
+			return f.change(func() { repo.Fix, repo.Reply = "", summary })
 		}
 	}
 	if err := f.checkChangedFiles(ctx, repo, base); err != nil {
 		return err
 	}
 	if repo.Name != systemTests { // those are type checked and run with the whole system
-		fmt.Println("  Running its check...")
+		f.printf("  %s: running its check...\n", repo.Name)
 		if output, err := f.check(ctx, repo); err != nil {
 			if ctx.Err() != nil || !errors.Is(err, errCheckFailed) {
 				return err
@@ -534,9 +731,10 @@ func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, 
 	if err != nil {
 		return err
 	}
-	repo.Commit, repo.Title, repo.Summary = commit, title, summary
-	repo.Fix, repo.Reply = "", ""
-	return nil
+	return f.change(func() {
+		repo.Commit, repo.Title, repo.Summary = commit, title, summary
+		repo.Fix, repo.Reply = "", ""
+	})
 }
 
 func (f *factory) checkChangedFiles(ctx context.Context, repo *RepoRun, base string) error {
@@ -570,7 +768,7 @@ func (f *factory) publish(ctx context.Context) (bool, error) {
 		if repo.PR != "" {
 			continue
 		}
-		if err := runGit(ctx, repo.Worktree, nil, "push", "--quiet", "origin", repo.Commit+":refs/heads/"+f.run.Branch); err != nil {
+		if err := f.gitLocked(ctx, repo.Name, repo.Worktree, "push", "--quiet", "origin", repo.Commit+":refs/heads/"+f.run.Branch); err != nil {
 			return false, err
 		}
 		// There is one already when an earlier run stopped right after creating it.
@@ -585,7 +783,7 @@ func (f *factory) publish(ctx context.Context) (bool, error) {
 			}
 		}
 		repo.PR = strings.TrimSpace(url)
-		fmt.Println(" ", repo.PR)
+		f.printf("  %s\n", repo.PR)
 		if err := f.save(); err != nil {
 			return false, err
 		}
@@ -598,30 +796,35 @@ func (f *factory) publish(ctx context.Context) (bool, error) {
 	if _, err := f.comment(ctx, f.publishedComment()); err != nil {
 		return false, err
 	}
-	fmt.Printf("  Agents cost $%.2f\n", f.totalCost())
+	f.run.PublishedAt = time.Now()
+	f.printf("  Agents cost $%.2f\n", f.run.cost())
 	return false, f.enter(stageMerge)
 }
 
 // awaitMerge cleans up and closes the issue once a person has merged everything.
 func (f *factory) awaitMerge(ctx context.Context) (bool, error) {
-	var open []*RepoRun
+	var open, rejected []*RepoRun
 	for _, repo := range f.run.Repos {
-		state, err := f.gh(ctx, "", "pr", "view", repo.PR, "--json", "state", "--jq", ".state")
-		if err != nil {
+		if err := f.followPR(ctx, repo); err != nil {
 			return false, err
 		}
-		switch strings.TrimSpace(state) {
-		case "MERGED":
-		case "OPEN":
+		switch repo.Outcome.State {
+		case prOpen:
 			open = append(open, repo)
-		default:
-			return false, fmt.Errorf("%s was closed without merging; nothing was cleaned up", repo.PR)
+		case prClosed:
+			rejected = append(rejected, repo)
 		}
 	}
+	if err := f.save(); err != nil {
+		return false, err
+	}
+	if len(rejected) > 0 {
+		return false, askPerson("%s was closed without merging, so nothing was cleaned up; reopen it to continue", rejected[0].PR)
+	}
 	if len(open) > 0 {
-		f.say("Ready for you to merge, in this order. Then run this again to finish.")
+		f.say("Ready for you to merge, in this order.%s", f.thenRun(" Then run this again to finish."))
 		for _, repo := range open {
-			fmt.Printf("  %-20s %s\n", repo.Name, repo.PR)
+			f.printf("  %-20s %s\n", repo.Name, repo.PR)
 		}
 		return true, nil
 	}
@@ -632,19 +835,19 @@ func (f *factory) awaitMerge(ctx context.Context) (bool, error) {
 	}
 	for _, repo := range f.run.Repos {
 		if path := choices[repo.Name].Path; path != "" && f.w.abs(path) == repo.Worktree {
-			return false, fmt.Errorf("everything is merged, but your stack is set to run %s from %s, which would be removed; switch first:\n  ./devtool pull %[1]s && ./devtool use %[1]s container", repo.Name, repo.Worktree)
+			return false, needsPerson{err: fmt.Errorf("everything is merged, but your stack is set to run %s from %s, which would be removed; switch first: ./devtool pull %[1]s && ./devtool use %[1]s container", repo.Name, repo.Worktree)}
 		}
 	}
 
 	f.say("Everything is merged, cleaning up")
 	for _, repo := range f.run.Repos {
 		if isDir(repo.Worktree) {
-			if err := runGit(ctx, repo.Main, nil, "worktree", "remove", repo.Worktree); err != nil {
+			if err := f.gitLocked(ctx, repo.Name, repo.Main, "worktree", "remove", repo.Worktree); err != nil {
 				return false, err
 			}
 		}
 		if refExists(repo.Main, "refs/heads/"+f.run.Branch) {
-			if err := runGit(ctx, repo.Main, nil, "branch", "--quiet", "-D", f.run.Branch); err != nil {
+			if err := f.gitLocked(ctx, repo.Name, repo.Main, "branch", "--quiet", "-D", f.run.Branch); err != nil {
 				return false, err
 			}
 		}
@@ -657,27 +860,22 @@ func (f *factory) awaitMerge(ctx context.Context) (bool, error) {
 	if _, err := f.gh(ctx, "", "issue", "close", strconv.Itoa(f.run.Issue.Number), "-R", f.slug, "--reason", "completed"); err != nil {
 		return false, err
 	}
+	f.run.FinishedAt = time.Now()
 	return false, f.enter(stageDone)
 }
 
-func (f *factory) reportBlocked(ctx context.Context, b blocked) {
+// reportBlocked puts the reason and a label on the issue, and returns whether that worked. The reason must be a single
+// line: the rest of an error can hold logs and local paths, and the issue is public.
+func (f *factory) reportBlocked(ctx context.Context, reason string) bool {
 	number := strconv.Itoa(f.run.Issue.Number)
-	// Only the first line: the rest can hold logs and local paths, and the issue is public.
-	_, err := f.comment(ctx, "The factory stopped while in stage **"+f.run.Stage+"**.\n\n> "+firstLine(b.Error())+"\n\nThe logs are on the machine that ran it.")
+	_, err := f.comment(ctx, "The factory stopped while in stage **"+f.run.Stage+"**.\n\n> "+reason+"\n\nThe logs are on the machine that ran it. Remove the label `"+labelBlocked+"` to try again.")
 	if err == nil {
 		_, err = f.gh(ctx, "", "issue", "edit", number, "-R", f.slug, "--add-label", labelBlocked)
 	}
 	if err != nil {
-		fmt.Fprintln(os.Stderr, warnStyle.Render("Could not report this on the issue: "+err.Error()))
+		f.printf("%s\n", warnStyle.Render("Could not report this on the issue: "+firstLine(err.Error())))
 	}
-}
-
-func (f *factory) totalCost() float64 {
-	cost := f.run.PlanCostUSD + f.run.CheckCost
-	for _, r := range f.run.Repos {
-		cost += r.CostUSD
-	}
-	return cost
+	return err == nil
 }
 
 // --- git ---
@@ -696,6 +894,16 @@ func runGit(ctx context.Context, dir string, stdin *strings.Reader, args ...stri
 		return fmt.Errorf("git %s: %w\n%s", args[0], err, strings.TrimSpace(string(out)))
 	}
 	return nil
+}
+
+// gitLocked runs a git command that changes what all worktrees of a repository share, one at a time.
+func (f *factory) gitLocked(ctx context.Context, repo, dir string, args ...string) error {
+	unlock, err := f.w.lock(ctx, "git-"+repo)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return runGit(ctx, dir, nil, args...)
 }
 
 func gitOutput(ctx context.Context, dir string, args ...string) (string, error) {

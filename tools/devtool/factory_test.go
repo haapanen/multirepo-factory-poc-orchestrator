@@ -28,6 +28,7 @@ type world struct {
 	title  string
 	notes  []map[string]any
 	prs    map[string]string // url -> state
+	pr     map[string]string // url -> full answer, instead of the state
 	bodies map[string]string
 	closed bool
 	writer map[string]bool
@@ -39,6 +40,7 @@ type world struct {
 	verify func(step string, sources map[string]Source) error // step: the services from a worktree, and "tests"
 	found  map[string][][]Finding                             // answers of the cause and review agents
 	steps  []string
+	during func(agent string) error // called while an agent works
 	mu     sync.Mutex
 }
 
@@ -54,6 +56,7 @@ func newWorld(t *testing.T) *world {
 	for _, v := range []string{"GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL"} {
 		t.Setenv(v, "t@example.com")
 	}
+	config := ""
 	clone := func(name string, files ...string) string {
 		origin := filepath.Join(dir, "github.com", "acme", name+".git")
 		checkout := filepath.Join(dir, name)
@@ -63,6 +66,9 @@ func newWorld(t *testing.T) *world {
 		for _, file := range append(files, "README.md") {
 			put(t, checkout, file, "original\n")
 		}
+		if config != "" {
+			put(t, checkout, "factory.json", config)
+		}
 		git(t, checkout, "add", "-A")
 		git(t, checkout, "commit", "-q", "-m", "init")
 		git(t, checkout, "push", "-q", "origin", "main")
@@ -70,11 +76,15 @@ func newWorld(t *testing.T) *world {
 	}
 	root := clone("orchestrator", "e2e/a.spec.ts", ".gitignore")
 	put(t, root, ".git/info/exclude", ".devtool/\n")
+	config = `{"check": "./check", "dependsOn": []}`
 	clone("api", "tests/api_test.cs")
+	config = `{"check": "./check", "dependsOn": ["api"]}`
 	clone("web")
+	clone("worker")
 	w := &Workspace{Root: root, E2E: E2E{Tests: "e2e/*.spec.ts"}, Services: []Service{
 		{Name: "web", Directory: "../web", Image: "example/web"},
 		{Name: "api", Directory: "../api", Image: "example/api"},
+		{Name: "worker", Directory: "../worker", Image: "example/worker"},
 	}}
 
 	x := &world{t: t, w: w, clock: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), title: "Add due dates!",
@@ -84,6 +94,7 @@ func newWorld(t *testing.T) *world {
 		edits: map[string][]func(string){
 			"api":       {func(d string) { put(t, d, "due.cs", "x") }},
 			"web":       {func(d string) { put(t, d, "due.ts", "x") }},
+			"worker":    {func(d string) { put(t, d, "due.go", "x") }},
 			systemTests: {func(d string) { put(t, d, "e2e/due.spec.ts", "x") }},
 		}}
 	x.open()
@@ -100,7 +111,11 @@ func (x *world) open() {
 	x.t.Cleanup(release)
 	release()
 	f.gh, f.agent = x.gh, x.agent
-	f.check = func(_ context.Context, r *RepoRun) (string, error) { return "check output", pop(x.checks, r.Name) }
+	f.check = func(_ context.Context, r *RepoRun) (string, error) {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		return "check output", pop(x.checks, r.Name)
+	}
 	f.verify = func(_ context.Context, sources map[string]Source, orchestrator string, _ io.Writer) error {
 		x.mu.Lock()
 		defer x.mu.Unlock()
@@ -174,6 +189,8 @@ func stream(items []map[string]any) string {
 }
 
 func (x *world) gh(_ context.Context, stdin string, args ...string) (string, error) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
 	call := strings.Join(args, " ")
 	switch {
 	case strings.HasPrefix(call, "issue view"):
@@ -221,12 +238,26 @@ func (x *world) gh(_ context.Context, stdin string, args ...string) (string, err
 		x.bodies[args[2]] = stdin
 		return "", nil
 	case strings.HasPrefix(call, "pr view"):
-		return x.prs[args[2]], nil
+		if pr, ok := x.pr[args[2]]; ok {
+			return pr, nil
+		}
+		for _, r := range x.f.run.Repos {
+			if r.PR == args[2] {
+				return fmt.Sprintf(`{"state":%q,"commits":[{"oid":%q}]}`, x.prs[args[2]], r.Commit), nil
+			}
+		}
 	}
 	return "", fmt.Errorf("unexpected: gh %s", call)
 }
 
 func (x *world) agent(_ context.Context, job agentJob) (agentResult, error) {
+	if x.during != nil {
+		if err := x.during(job.Name); err != nil {
+			return agentResult{}, err
+		}
+	}
+	x.mu.Lock()
+	defer x.mu.Unlock()
 	x.jobs = append(x.jobs, job)
 	if out, ok := job.Out.(*findings); ok {
 		if answers := x.found[job.Name]; len(answers) > 0 {

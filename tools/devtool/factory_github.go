@@ -81,10 +81,10 @@ func (f *factory) approvedIssue(ctx context.Context, number int) (Issue, error) 
 		return Issue{}, err
 	}
 	if labelled.IsZero() {
-		return Issue{}, fmt.Errorf("%s was not added by someone with write access", labelPlan)
+		return Issue{}, askPerson("%s was not added by someone with write access", labelPlan)
 	}
 	if changed.After(labelled) {
-		return Issue{}, fmt.Errorf("issue %d was edited after it was labelled; read it again, then remove and add %s", number, labelPlan)
+		return Issue{}, askPerson("issue %d was edited after it was labelled; read it again, then remove and add %s", number, labelPlan)
 	}
 	return issue, nil
 }
@@ -99,10 +99,24 @@ func (f *factory) checkUnchanged(ctx context.Context) error {
 		return fmt.Errorf("issue %d was closed", issue.Number)
 	}
 	if issue.Title != f.run.Issue.Title || issue.Body != f.run.Issue.Body {
-		return fmt.Errorf("issue %d was edited since it was planned; delete %s to start over", issue.Number, f.runFile())
+		return needsPerson{
+			fmt.Errorf("issue %d was edited since it was planned; delete %s to start over", issue.Number, f.runFile()),
+			fmt.Sprintf("issue %d was edited since it was planned; undo the edit, or delete the saved run on the machine that runs the factory to start over", issue.Number)}
 	}
-	if slices.Contains(labels, labelBlocked) { // trying again
-		_, err = f.gh(ctx, "", "issue", "edit", strconv.Itoa(issue.Number), "-R", f.slug, "--remove-label", labelBlocked)
+	if !slices.Contains(labels, labelBlocked) {
+		return nil
+	}
+	if f.unattended {
+		return needsPerson{err: fmt.Errorf("someone added %s; remove it to continue", labelBlocked)}
+	}
+	return f.removeLabel(ctx, labelBlocked) // trying again
+}
+
+// removeLabel removes a label from the issue if it is there.
+func (f *factory) removeLabel(ctx context.Context, label string) error {
+	_, labels, _, err := f.fetchIssue(ctx, f.run.Issue.Number)
+	if err == nil && slices.Contains(labels, label) {
+		_, err = f.gh(ctx, "", "issue", "edit", strconv.Itoa(f.run.Issue.Number), "-R", f.slug, "--remove-label", label)
 	}
 	return err
 }
