@@ -86,7 +86,7 @@ type RepoRun struct {
 type Run struct {
 	Issue       Issue             `json:"issue"`
 	Stage       string            `json:"stage"`
-	Base        map[string]string `json:"base"` // commit of main each repository was planned and is built from
+	Base        map[string]string `json:"base"` // commit of main each repository is built from
 	Plan        *Plan             `json:"plan,omitempty"`
 	PlannedAt   time.Time         `json:"plannedAt"` // when the plan was posted, by GitHub's clock
 	PlanCostUSD float64           `json:"planCostUsd"`
@@ -268,26 +268,9 @@ func (f *factory) plan(ctx context.Context) (bool, error) {
 	f.run.Issue = issue
 	f.say("Planning issue %d: %s", issue.Number, issue.Title)
 
-	sources := filepath.Join(f.dir, "sources")
-	if err := os.RemoveAll(sources); err != nil {
+	sources, err := f.exportMain(ctx)
+	if err != nil {
 		return false, err
-	}
-	f.run.Base = map[string]string{}
-	for name, checkout := range f.checkouts() {
-		if !isDir(checkout) {
-			return false, fmt.Errorf("%s is not cloned; run: ./devtool clone %s", name, name)
-		}
-		if err := runGit(ctx, checkout, nil, "fetch", "--quiet", "origin"); err != nil {
-			return false, err
-		}
-		base, err := gitOutput(ctx, checkout, "rev-parse", "origin/"+defaultBranch)
-		if err != nil {
-			return false, err
-		}
-		f.run.Base[name] = base
-		if err := exportCommit(ctx, checkout, base, filepath.Join(sources, name)); err != nil {
-			return false, err
-		}
 	}
 
 	var plan Plan
@@ -309,6 +292,32 @@ func (f *factory) plan(ctx context.Context) (bool, error) {
 	f.run.Plan, f.run.PlannedAt = &plan, at
 	f.run.Branch = fmt.Sprintf("factory/%d-%s", issue.Number, slugify(issue.Title))
 	return false, f.enter(stageApproval)
+}
+
+// exportMain fetches every repository, and writes out main of each for agents to read and tests to run from.
+func (f *factory) exportMain(ctx context.Context) (string, error) {
+	sources := filepath.Join(f.dir, "sources")
+	if err := os.RemoveAll(sources); err != nil {
+		return "", err
+	}
+	f.run.Base = map[string]string{}
+	for name, checkout := range f.checkouts() {
+		if !isDir(checkout) {
+			return "", fmt.Errorf("%s is not cloned; run: ./devtool clone %s", name, name)
+		}
+		if err := runGit(ctx, checkout, nil, "fetch", "--quiet", "origin"); err != nil {
+			return "", err
+		}
+		base, err := gitOutput(ctx, checkout, "rev-parse", "origin/"+defaultBranch)
+		if err != nil {
+			return "", err
+		}
+		f.run.Base[name] = base
+		if err := exportCommit(ctx, checkout, base, filepath.Join(sources, name)); err != nil {
+			return "", err
+		}
+	}
+	return sources, nil
 }
 
 // checkouts are the main checkouts of every repository an agent may work in.
@@ -354,6 +363,10 @@ func (f *factory) awaitApproval(ctx context.Context) (bool, error) {
 	case approved && len(f.run.Plan.Questions) > 0:
 		return true, fmt.Errorf("the plan has open questions: answer them in a comment on %s, then run again for a new plan", f.run.Issue.URL)
 	case approved:
+		// Main may have moved on since the plan was made.
+		if _, err := f.exportMain(ctx); err != nil {
+			return false, err
+		}
 		if err := f.prepareRepos(); err != nil {
 			return false, err
 		}

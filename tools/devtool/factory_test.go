@@ -321,6 +321,20 @@ func TestEditingTheIssueStopsTheRun(t *testing.T) {
 	x.fails("edited since it was planned")
 }
 
+func TestBuildsFromMainAsItIsWhenApproved(t *testing.T) {
+	x := newWorld(t)
+	x.approve()
+	api := x.f.w.abs("../api")
+	put(t, api, "merged-later", "x")
+	git(t, api, "add", "-A")
+	git(t, api, "commit", "-q", "-m", "later")
+	git(t, api, "push", "-q", "origin", "main")
+	x.run(stageMerge)
+	if _, err := os.Stat(filepath.Join(x.f.run.Repos[0].Worktree, "merged-later")); err != nil {
+		t.Error(err)
+	}
+}
+
 func TestACommentLeadsToANewPlan(t *testing.T) {
 	x := newWorld(t)
 	x.plan.Questions = []string{"Which time zone?"}
