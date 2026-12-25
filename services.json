@@ -23,6 +23,7 @@
   ],
   "e2e": {
     "command": "./e2e/run",
+    "tests": "e2e/*.spec.ts",
     "service": "frontend"
   }
 }

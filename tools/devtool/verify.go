@@ -47,7 +47,7 @@ func verifyCommand(w *Workspace) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return w.verify(ctx, sources)
+			return w.verify(ctx, sources, w.Root)
 		},
 	}
 }
@@ -79,8 +79,9 @@ func (w *Workspace) parseSources(args []string) (map[string]Source, error) {
 	return sources, nil
 }
 
-// verify runs the end-to-end tests on a temporary stack made of the given sources.
-func (w *Workspace) verify(ctx context.Context, sources map[string]Source) (err error) {
+// verify runs the end-to-end tests on a temporary stack made of the given sources. The tests and the AppHost
+// come from orchestrator, which is this checkout or a worktree of it.
+func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orchestrator string) (err error) {
 	target, err := w.service(w.E2E.Service)
 	if err != nil {
 		return fmt.Errorf("services.json, e2e: %w", err)
@@ -114,7 +115,7 @@ func (w *Workspace) verify(ctx context.Context, sources map[string]Source) (err 
 	// and rebuilding the AppHost must not replace files that `up` is using.
 	stack := &Workspace{Root: filepath.Join(dir, "orchestrator"), Services: w.Services, E2E: w.E2E, Stack: name}
 	defer os.RemoveAll(stack.Root)
-	if err := copyCheckout(ctx, w.Root, stack.Root); err != nil {
+	if err := copyCheckout(ctx, orchestrator, stack.Root); err != nil {
 		return fmt.Errorf("copying the orchestrator: %w", err)
 	}
 	// Aspire would apply its fixed ports over the ones in stackEnv, even with --no-launch-profile.
@@ -191,7 +192,7 @@ func copyCheckout(ctx context.Context, from, to string) error {
 		return err
 	}
 	for _, name := range strings.Split(strings.TrimRight(string(out), "\x00"), "\x00") {
-		info, err := os.Stat(filepath.Join(from, name))
+		info, err := os.Lstat(filepath.Join(from, name)) // a link could point anywhere, so links are left out
 		if errors.Is(err, os.ErrNotExist) {
 			continue // deleted, but not committed yet
 		}
