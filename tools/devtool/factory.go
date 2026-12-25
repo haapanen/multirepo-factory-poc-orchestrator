@@ -47,6 +47,9 @@ const (
 	stagePublish  = "publish"
 	stageMerge    = "merge"
 	stageDone     = "done"
+
+	// stageUpdate is entered from stageMerge when main has moved on, and leads back to stageBuild.
+	stageUpdate = "update"
 )
 
 // Plan is what the planning agent returns.
@@ -73,18 +76,20 @@ type Contract struct {
 
 // RepoRun is the work in one repository.
 type RepoRun struct {
-	Name     string  `json:"name"` // service, or systemTests
-	Task     string  `json:"task"`
-	Main     string  `json:"main"` // main checkout
-	Worktree string  `json:"worktree"`
-	Slug     string  `json:"slug"` // owner/name on GitHub
-	Session  string  `json:"session,omitempty"`
-	CostUSD  float64 `json:"costUsd"`
-	Title    string  `json:"title,omitempty"`
-	Summary  string  `json:"summary,omitempty"`
-	Commit   string  `json:"commit,omitempty"`
-	PR       string  `json:"pr,omitempty"`
-	Outcome  Outcome `json:"outcome"`
+	Name     string   `json:"name"` // service, or systemTests
+	Task     string   `json:"task"`
+	Main     string   `json:"main"` // main checkout
+	Worktree string   `json:"worktree"`
+	Slug     string   `json:"slug"` // owner/name on GitHub
+	Session  string   `json:"session,omitempty"`
+	CostUSD  float64  `json:"costUsd"`
+	Title    string   `json:"title,omitempty"`
+	Summary  string   `json:"summary,omitempty"`
+	Commit   string   `json:"commit,omitempty"`
+	Pushed   string   `json:"pushed,omitempty"` // what the pull request had when last seen
+	Later    []string `json:"later,omitempty"`  // commits by an agent since the pull request was opened
+	PR       string   `json:"pr,omitempty"`
+	Outcome  Outcome  `json:"outcome"`
 
 	Fix   string   `json:"fix,omitempty"`   // what a system test or review found, not handled yet
 	Reply string   `json:"reply,omitempty"` // why the agent changed nothing for the last Fix
@@ -104,6 +109,7 @@ type Run struct {
 	Tested      []string          `json:"tested,omitempty"` // system tests that passed
 	Branch      string            `json:"branch,omitempty"`
 	Repos       []*RepoRun        `json:"repos,omitempty"`
+	FromSource  []string          `json:"fromSource,omitempty"` // main of these moved; their image may not be published yet
 
 	Records
 	Stop     *Stop `json:"stop,omitempty"`     // why it is not continuing
@@ -265,6 +271,16 @@ func (f *factory) work(ctx context.Context) error {
 	stages := map[string]func(context.Context) (wait bool, err error){
 		stagePlan: f.plan, stageApproval: f.awaitApproval, stageBuild: f.build,
 		stageVerify: f.verifySystem, stageReview: f.review, stagePublish: f.publish, stageMerge: f.awaitMerge,
+		stageUpdate: f.update,
+	}
+	if f.published() && slices.Contains([]string{stageBuild, stageVerify, stageReview}, f.run.Stage) {
+		touched, err := f.touched(ctx)
+		if err != nil {
+			return f.stopped(ctx, err)
+		}
+		if touched {
+			f.run.Stage = stageUpdate
+		}
 	}
 	for f.run.Stage != stageDone {
 		current := f.run.Stage
@@ -646,6 +662,15 @@ func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, waitedFor []stri
 	if repo.Fix != "" {
 		prompt = fixPrompt(repo.Fix)
 	}
+	err = f.attempt(ctx, repo, base, link, nil, prompt)
+	if err != nil && repo.PR != "" {
+		err = errors.Join(err, f.discard(ctx, repo, link))
+	}
+	return err
+}
+
+// attempt has the agent work on the repository until the result is accepted. m is nil unless main is being merged.
+func (f *factory) attempt(ctx context.Context, repo *RepoRun, base string, link []byte, m *merging, prompt string) error {
 	var problem error
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		if attempt > 1 {
@@ -670,7 +695,7 @@ func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, waitedFor []stri
 			return err
 		}
 
-		problem = f.acceptChange(ctx, repo, base, link, out.Title, out.Summary)
+		problem = f.acceptChange(ctx, repo, base, link, m, out.Title, out.Summary)
 		var b blocked
 		if !errors.As(problem, &b) {
 			return problem
@@ -681,24 +706,25 @@ func (f *factory) buildRepo(ctx context.Context, repo *RepoRun, waitedFor []stri
 	return blocked{fmt.Errorf("%s: no working change after %d attempts: %w", repo.Name, maxAttempts, problem)}
 }
 
+// linkUntouched makes sure that git, which runs outside the sandbox, still uses the repository it should.
+func linkUntouched(repo *RepoRun, link []byte) error {
+	now, err := os.ReadFile(filepath.Join(repo.Worktree, ".git"))
+	if err != nil || string(now) != string(link) {
+		return fmt.Errorf("%s/.git was changed; stopping", repo.Worktree)
+	}
+	return nil
+}
+
 // acceptChange stages, checks and commits what the agent left in the worktree. A blocked error is something
 // the agent can fix.
-func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, link []byte, title, summary string) error {
-	// Git runs outside the sandbox, so make sure it still uses the repository it should.
-	untouched := func() error {
-		now, err := os.ReadFile(filepath.Join(repo.Worktree, ".git"))
-		if err != nil || string(now) != string(link) {
-			return fmt.Errorf("%s/.git was changed; stopping", repo.Worktree)
-		}
-		return nil
-	}
-	if err := untouched(); err != nil {
+func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, link []byte, m *merging, title, summary string) error {
+	if err := linkUntouched(repo, link); err != nil {
 		return err
 	}
 	if err := runGit(ctx, repo.Worktree, nil, "add", "--all"); err != nil {
 		return err
 	}
-	if repo.Fix != "" {
+	if repo.Fix != "" && m == nil {
 		staged, err := gitOutput(ctx, repo.Worktree, "diff", "--cached", "--name-only", "HEAD")
 		if err != nil {
 			return err
@@ -710,6 +736,11 @@ func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, 
 	if err := f.checkChangedFiles(ctx, repo, base); err != nil {
 		return err
 	}
+	if m != nil {
+		if names := m.unresolved(ctx, repo); len(names) > 0 {
+			return blocked{fmt.Errorf("there are still conflict markers in %s", strings.Join(names, ", "))}
+		}
+	}
 	if repo.Name != systemTests { // those are type checked and run with the whole system
 		f.printf("  %s: running its check...\n", repo.Name)
 		if output, err := f.check(ctx, repo); err != nil {
@@ -719,11 +750,17 @@ func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, 
 			return blocked{fmt.Errorf("%w\n\n%s", err, tail(output, 12_000))}
 		}
 	}
-	if err := untouched(); err != nil {
+	if err := linkUntouched(repo, link); err != nil {
 		return err
 	}
 	// Only what was staged before the check, so nothing the check wrote ends up in the commit.
 	message := fmt.Sprintf("%s\n\n%s\n\nCo-Authored-By: Claude <noreply@anthropic.com>", title, summary)
+	if m != nil {
+		message = fmt.Sprintf("Merge branch '%s' into %s", defaultBranch, f.run.Branch)
+		if len(m.conflicts) > 0 {
+			message += "\n\nConflicts were resolved in:\n" + bullets(m.conflicts)
+		}
+	}
 	if err := runGit(ctx, repo.Worktree, strings.NewReader(message), "commit", "--quiet", "--no-verify", "--file", "-"); err != nil {
 		return err
 	}
@@ -732,8 +769,13 @@ func (f *factory) acceptChange(ctx context.Context, repo *RepoRun, base string, 
 		return err
 	}
 	return f.change(func() {
+		if repo.PR != "" && (m == nil || title != repo.Title || summary != repo.Summary || len(m.conflicts) > 0) {
+			repo.Later = append(repo.Later, commit)
+		}
 		repo.Commit, repo.Title, repo.Summary = commit, title, summary
-		repo.Fix, repo.Reply = "", ""
+		if m == nil {
+			repo.Fix, repo.Reply = "", ""
+		}
 	})
 }
 
@@ -763,13 +805,48 @@ func (f *factory) checkChangedFiles(ctx context.Context, repo *RepoRun, base str
 
 // publish pushes the branches and opens the pull requests, then links them to each other.
 func (f *factory) publish(ctx context.Context) (bool, error) {
-	f.say("Opening pull requests")
+	updating := f.published()
+	if updating {
+		f.say("Updating the pull requests")
+	} else {
+		f.say("Opening pull requests")
+	}
+	var open, changed []*RepoRun
 	for _, repo := range f.run.Repos {
 		if repo.PR != "" {
+			if err := f.followPR(ctx, repo); err != nil {
+				return false, err
+			}
+			if repo.Outcome.State != prOpen { // what was not pushed is noticed when main is compared
+				continue
+			}
+			pushed, err := f.pushedByPeople(ctx, repo)
+			if err != nil {
+				return false, err
+			}
+			if pushed {
+				f.printf("  %s: someone pushed to the pull request, so it has to be tested again\n", repo.Name)
+				return false, f.enter(stageUpdate)
+			}
+		}
+		open = append(open, repo)
+	}
+	for _, repo := range open {
+		if repo.PR != "" && repo.Pushed == repo.Commit {
 			continue
 		}
 		if err := f.gitLocked(ctx, repo.Name, repo.Worktree, "push", "--quiet", "origin", repo.Commit+":refs/heads/"+f.run.Branch); err != nil {
 			return false, err
+		}
+		if repo.PR != "" {
+			if slices.Contains(repo.Later, repo.Commit) {
+				changed = append(changed, repo)
+			}
+			if err := f.change(func() { repo.Pushed = repo.Commit }); err != nil {
+				return false, err
+			}
+			f.printf("  %s\n", repo.PR)
+			continue
 		}
 		// There is one already when an earlier run stopped right after creating it.
 		url, err := f.gh(ctx, "", "pr", "list", "-R", repo.Slug, "--head", f.run.Branch, "--state", "open", "--json", "url", "--jq", ".[0].url // empty")
@@ -782,21 +859,28 @@ func (f *factory) publish(ctx context.Context) (bool, error) {
 				return false, err
 			}
 		}
-		repo.PR = strings.TrimSpace(url)
+		repo.PR, repo.Pushed = strings.TrimSpace(url), repo.Commit
 		f.printf("  %s\n", repo.PR)
 		if err := f.save(); err != nil {
 			return false, err
 		}
 	}
-	for _, repo := range f.run.Repos {
+	for _, repo := range open {
 		if _, err := f.gh(ctx, f.prBody(ctx, repo), "pr", "edit", repo.PR, "--body-file", "-"); err != nil {
 			return false, err
 		}
 	}
-	if _, err := f.comment(ctx, f.publishedComment()); err != nil {
-		return false, err
+	switch {
+	case f.run.PublishedAt.IsZero():
+		if _, err := f.comment(ctx, f.publishedComment()); err != nil {
+			return false, err
+		}
+		f.run.PublishedAt = time.Now()
+	case len(changed) > 0: // merging main without conflicts is not worth a message
+		if _, err := f.comment(ctx, updatedComment(changed)); err != nil {
+			return false, err
+		}
 	}
-	f.run.PublishedAt = time.Now()
 	f.printf("  Agents cost $%.2f\n", f.run.cost())
 	return false, f.enter(stageMerge)
 }
@@ -822,6 +906,13 @@ func (f *factory) awaitMerge(ctx context.Context) (bool, error) {
 		return false, askPerson("%s was closed without merging, so nothing was cleaned up; reopen it to continue", rejected[0].PR)
 	}
 	if len(open) > 0 {
+		update, err := f.needsUpdate(ctx)
+		if err != nil {
+			return false, err
+		}
+		if update {
+			return false, f.enter(stageUpdate)
+		}
 		f.say("Ready for you to merge, in this order.%s", f.thenRun(" Then run this again to finish."))
 		for _, repo := range open {
 			f.printf("  %-20s %s\n", repo.Name, repo.PR)
@@ -1078,6 +1169,9 @@ func (f *factory) prBody(ctx context.Context, repo *RepoRun) string {
 		fmt.Fprintf(&b, "- End-to-end tests: %s\n", step)
 	}
 	b.WriteString("- Reviewed by an agent that did not write it\n")
+	if len(repo.Later) > 0 {
+		b.WriteString("\n### Changed since it was opened\n\nMain moved on, and an agent had to resolve conflicts or fix something. Look at these commits if you reviewed this before:\n\n" + bullets(repo.Later))
+	}
 	if len(repo.Notes) > 0 {
 		fmt.Fprintf(&b, "\n### Notes from the review\n\nNot fixed, for you to judge:\n\n%s", bullets(repo.Notes))
 	}
@@ -1090,6 +1184,15 @@ func (f *factory) publishedComment() string {
 	b.WriteString("## Ready to merge\n\nMerge in this order:\n\n")
 	for i, r := range f.run.Repos {
 		fmt.Fprintf(&b, "%d. %s: %s\n", i+1, r.Name, r.PR)
+	}
+	return b.String()
+}
+
+func updatedComment(changed []*RepoRun) string {
+	var b strings.Builder
+	b.WriteString("## Updated with main\n\nMain moved on, and an agent had to resolve conflicts or fix something. Everything was tested and reviewed again. If you reviewed these before, look at the new commits:\n\n")
+	for _, r := range changed {
+		fmt.Fprintf(&b, "- %s: %s\n", r.Name, r.PR)
 	}
 	return b.String()
 }

@@ -243,7 +243,7 @@ func (x *world) gh(_ context.Context, stdin string, args ...string) (string, err
 		}
 		for _, r := range x.f.run.Repos {
 			if r.PR == args[2] {
-				return fmt.Sprintf(`{"state":%q,"commits":[{"oid":%q}]}`, x.prs[args[2]], r.Commit), nil
+				return fmt.Sprintf(`{"state":%q,"commits":[{"oid":%q}]}`, x.prs[args[2]], r.pushed()), nil
 			}
 		}
 	}
