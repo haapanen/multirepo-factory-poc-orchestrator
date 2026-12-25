@@ -41,7 +41,7 @@ func rootCommand(w *Workspace) *cobra.Command {
 			return w.save(picked)
 		},
 	}
-	root.AddCommand(upCommand(w), statusCommand(w), useCommand(w), worktreeCommand(w),
+	root.AddCommand(upCommand(w), downCommand(w), statusCommand(w), useCommand(w), worktreeCommand(w),
 		cloneCommand(w), buildCommand(w), pullCommand(w))
 	return root
 }
@@ -52,6 +52,15 @@ func upCommand(w *Workspace) *cobra.Command {
 		Short: "Run the system, restarting it whenever a service is switched",
 		Args:  cobra.NoArgs,
 		RunE:  func(*cobra.Command, []string) error { return w.up() },
+	}
+}
+
+func downCommand(w *Workspace) *cobra.Command {
+	return &cobra.Command{
+		Use:   "down",
+		Short: "Stop everything, including Postgres (data is kept)",
+		Args:  cobra.NoArgs,
+		RunE:  func(*cobra.Command, []string) error { return w.down() },
 	}
 }
 

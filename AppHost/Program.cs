@@ -1,10 +1,13 @@
 var builder = DistributedApplication.CreateBuilder(args);
-var workspace = new Workspace(Path.GetFullPath("..", builder.AppHostDirectory));
+var root = Path.GetFullPath("..", builder.AppHostDirectory);
+var workspace = new Workspace(root);
 
 // Persistent, so switching a service does not restart the database or lose data.
 var db = builder.AddPostgres("postgres")
     .WithDataVolume("multirepo-poc-postgres")
     .WithLifetime(ContainerLifetime.Persistent)
+    // Lets `devtool down` find the container that belongs to this checkout.
+    .WithContainerRuntimeArgs("--label", $"multirepo-poc.root={root}")
     .AddDatabase("todos");
 
 var api = AddApi(workspace["api"]);

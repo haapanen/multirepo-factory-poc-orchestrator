@@ -28,6 +28,7 @@ terminal. It notices the change and restarts, which takes about 15 seconds. The 
 ```bash
 ./devtool                                       # interactive picker
 ./devtool status                                # what runs from where
+./devtool down                                  # stop everything, from any terminal
 
 ./devtool clone api                             # clone next to this repository
 ./devtool use api local                         # run the main checkout
@@ -71,5 +72,6 @@ To add a service, add it to `services.json` and describe how to run it in `AppHo
 - On start, the Aspire CLI creates a localhost HTTPS development certificate and adds it to your trusted
   certificates. The services themselves use plain HTTP.
 - All sources share one database. A migration from a worktree stays applied after you switch back.
-- Postgres keeps running after `up` stops. To reset the data, remove its container and then the volume:
+- Ctrl+C in `up` stops the services but leaves Postgres running. `./devtool down` stops both and keeps the data.
+- To reset the data, run `./devtool down`, remove the Postgres container, then
   `docker volume rm multirepo-poc-postgres`.

@@ -9,6 +9,8 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -19,9 +21,11 @@ const (
 	portTimeout       = 20 * time.Second
 )
 
+var errStopped = errors.New("stopped")
+
 // lockUp takes the lock held for as long as `devtool up` runs. ok is false when another one has it.
 func (w *Workspace) lockUp() (lock *os.File, ok bool, err error) {
-	path := filepath.Join(w.Root, ".devtool", "up.lock")
+	path := w.lockPath()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, false, err
 	}
@@ -38,6 +42,8 @@ func (w *Workspace) lockUp() (lock *os.File, ok bool, err error) {
 	}
 	return lock, true, nil
 }
+
+func (w *Workspace) lockPath() string { return filepath.Join(w.Root, ".devtool", "up.lock") }
 
 func (w *Workspace) isUp() bool {
 	lock, ok, err := w.lockUp()
@@ -62,6 +68,14 @@ func (w *Workspace) up() error {
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 
+	// The lock file doubles as the pid file for `down`.
+	if err := lock.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := lock.WriteString(strconv.Itoa(os.Getpid())); err != nil {
+		return err
+	}
+
 	for first := true; ; first = false {
 		state := w.stateSnapshot()
 
@@ -69,7 +83,10 @@ func (w *Workspace) up() error {
 		var cmd *exec.Cmd
 		env, err := w.preflight()
 		if err == nil {
-			err = w.waitForPorts()
+			err = w.waitForPorts(stop)
+		}
+		if errors.Is(err, errStopped) {
+			return nil
 		}
 		if err == nil {
 			cmd, exited, err = w.startAppHost(env)
@@ -99,17 +116,20 @@ func (w *Workspace) up() error {
 
 // waitForPorts waits for the services' fixed ports. After a switch they are briefly still taken:
 // Aspire finishes stopping the old services in the background, after the AppHost has exited.
-func (w *Workspace) waitForPorts() error {
-	deadline := time.Now().Add(portTimeout)
+func (w *Workspace) waitForPorts(stop <-chan os.Signal) error {
+	deadline := time.After(portTimeout)
 	for _, s := range w.Services {
 		if s.Port == 0 {
 			continue
 		}
 		for !portFree(s.Port) {
-			if time.Now().After(deadline) {
+			select {
+			case <-stop:
+				return errStopped
+			case <-deadline:
 				return fmt.Errorf("port %d (%s) is in use by another program", s.Port, s.Name)
+			case <-time.After(100 * time.Millisecond):
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
 	}
 	return nil
@@ -122,6 +142,49 @@ func portFree(port int) bool {
 	}
 	listener.Close()
 	return true
+}
+
+// down stops a running `up`, from any terminal, and then this checkout's Postgres.
+func (w *Workspace) down() error {
+	if w.isUp() {
+		fmt.Println("Stopping services...")
+		if err := w.stopUp(); err != nil {
+			return err
+		}
+	}
+
+	out, err := exec.Command("docker", "ps", "-q", "--filter", "label=multirepo-poc.root="+w.Root).Output()
+	if err != nil {
+		return fmt.Errorf("listing containers: %w", err)
+	}
+	if ids := strings.Fields(string(out)); len(ids) > 0 {
+		fmt.Println("Stopping Postgres...")
+		if err := exec.Command("docker", append([]string{"stop"}, ids...)...).Run(); err != nil {
+			return fmt.Errorf("stopping Postgres: %w", err)
+		}
+	}
+	fmt.Println("Everything is stopped. Your data is kept.")
+	return nil
+}
+
+func (w *Workspace) stopUp() error {
+	data, err := os.ReadFile(w.lockPath())
+	if err != nil {
+		return err
+	}
+	pid, err := strconv.Atoi(string(data))
+	if err != nil {
+		return errors.New("cannot tell which process is running `up`; press Ctrl+C in its terminal")
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil {
+		return fmt.Errorf("stopping process %d: %w", pid, err)
+	}
+	for deadline := time.Now().Add(shutdownTimeout + 5*time.Second); w.isUp(); time.Sleep(100 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			return fmt.Errorf("process %d did not stop", pid)
+		}
+	}
+	return w.waitForPorts(nil)
 }
 
 func (w *Workspace) startAppHost(env []string) (*exec.Cmd, <-chan error, error) {
