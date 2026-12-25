@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Everything that must pass before a change can be merged. CI runs this same script.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+(cd tools/devtool && go vet ./... && go test ./...)
+dotnet build AppHost
