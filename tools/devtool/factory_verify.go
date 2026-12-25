@@ -89,6 +89,10 @@ func (f *factory) steps() []*step {
 
 // verifySystem tests every step. The existing tests must pass at each, and the new ones once everything is merged.
 func (f *factory) verifySystem(ctx context.Context) (bool, error) {
+	// The other services run as they are on main now, so the changes have to be based on that too.
+	if moved, err := f.updateIfMoved(ctx); moved || err != nil {
+		return false, err
+	}
 	f.say("Testing the whole system, as it will be after each merge")
 	steps := f.steps()
 	if err := f.runSteps(ctx, steps, 1); err != nil {
@@ -121,6 +125,10 @@ func (f *factory) verifySystem(ctx context.Context) (bool, error) {
 		return false, f.enter(stageReview)
 	}
 
+	// Main may have moved during the tests, and then the failure says nothing about the changes.
+	if moved, err := f.updateIfMoved(ctx); moved || err != nil {
+		return false, err
+	}
 	dir, err := f.exportForReview(ctx, failed)
 	if err != nil {
 		return false, err

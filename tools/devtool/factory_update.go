@@ -12,8 +12,8 @@ import (
 	"time"
 )
 
-// While pull requests wait to be merged, main moves on. The new main is then merged into them, an agent resolves
-// conflicts, and everything is tested and reviewed again before it is pushed.
+// Main moves on while an issue is built and while its pull requests wait to be merged. The new main is then merged into
+// the changes, an agent resolves conflicts, and everything is tested and reviewed again before it is pushed.
 
 // settleTime is how long main has to be left alone first: the pull requests of an issue are merged one after the
 // other, and each would start this again.
@@ -110,11 +110,22 @@ func (f *factory) needsUpdate(ctx context.Context) (bool, error) {
 	return true, nil
 }
 
-// update merges main into every open pull request. Building, testing and reviewing follow as for a new change.
+// updateIfMoved enters stageUpdate when main has something that these changes do not.
+func (f *factory) updateIfMoved(ctx context.Context) (bool, error) {
+	moved, _, err := f.movedMains(ctx)
+	if err != nil || len(moved) == 0 {
+		return false, err
+	}
+	f.printf("Main of %s has changed\n", strings.Join(moved, ", "))
+	return true, f.enter(stageUpdate)
+}
+
+// update merges main into every change that is not merged yet. Building, testing and reviewing follow as for a new change.
 func (f *factory) update(ctx context.Context) (bool, error) {
 	open, closed := false, false
 	for _, repo := range f.run.Repos {
 		if repo.PR == "" {
+			open = true
 			continue
 		}
 		if err := f.followPR(ctx, repo); err != nil {
@@ -129,7 +140,7 @@ func (f *factory) update(ctx context.Context) (bool, error) {
 	if !open || closed {
 		return false, f.enter(stageMerge) // which knows what to do
 	}
-	f.say("Updating the pull requests with main")
+	f.say("Merging the new main into the changes")
 	before := f.run.Base
 	if _, err := f.exportMain(ctx); err != nil {
 		f.run.Base = before
@@ -311,9 +322,8 @@ func (m *merging) unresolved(ctx context.Context, repo *RepoRun) []string {
 
 func (m *merging) prompt(problem string) string {
 	var b strings.Builder
-	b.WriteString(`Your change is in a pull request, and main has changed since. Main is now being merged into your branch, and the merge is
-in your working tree, not committed yet. Files may differ from what you remember, also because people may have changed
-your pull request.
+	b.WriteString(`Main has changed since you made your change. It is now being merged into your branch, and the merge is in your working
+tree, not committed yet. Files may differ from what you remember, also because people may have changed your branch.
 
 `)
 	if len(m.conflicts) > 0 {

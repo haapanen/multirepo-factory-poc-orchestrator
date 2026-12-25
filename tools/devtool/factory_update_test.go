@@ -282,3 +282,53 @@ func TestUpdatesWaitUntilMainIsQuiet(t *testing.T) {
 	x.run(stageMerge) // the pull requests can still be merged as they are
 	x.wantJobs()
 }
+
+func TestMainThatMovedBeforePublishingIsMergedFirst(t *testing.T) {
+	x := newWorld(t)
+	x.approve()
+	x.during = func(agent string) error {
+		if agent == systemTests { // after api and web were built
+			x.land("api", "due.cs", "theirs")
+			x.land("worker", "other.go", "x")
+		}
+		return nil
+	}
+	x.edits["api"] = append(x.edits["api"], func(d string) { put(t, d, "due.cs", "both") })
+	x.verify = func(_ string, sources map[string]Source) error {
+		if _, err := os.Stat(filepath.Join(sources["worker"].Choice.Path, "other.go")); err != nil {
+			t.Error("the tests should use the main that the changes are based on")
+		}
+		return nil
+	}
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "api", "review")
+	if len(x.steps) != 3 {
+		t.Errorf("nothing should be tested before the update, got %v", x.steps)
+	}
+	api := x.f.run.Repos[0]
+	x.wantPushed(api)
+	if got := x.read(api, api.Commit, "due.cs"); got != "both" {
+		t.Errorf("got %q", got)
+	}
+	if len(api.Later) != 0 || strings.Contains(x.bodies[api.PR], "Changed since it was opened") {
+		t.Error("nobody saw the pull request before the conflict was resolved")
+	}
+}
+
+func TestAFailureWhileMainMovesIsNotBlamedOnTheChange(t *testing.T) {
+	x := newWorld(t)
+	x.approve()
+	landed := false
+	x.verify = func(_ string, sources map[string]Source) error {
+		if !landed {
+			landed = true
+			x.land("worker", "other.go", "x")
+		}
+		if sources["worker"].Choice.Path == "" {
+			return failure
+		}
+		return nil
+	}
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "review")
+}
