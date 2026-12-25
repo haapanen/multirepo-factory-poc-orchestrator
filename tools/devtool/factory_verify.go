@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,10 +61,16 @@ func (f *factory) steps() []*step {
 	sources := map[string]Source{}
 	for _, s := range f.w.Services {
 		sources[s.Name] = containerSource(s, defaultTag)
+		if slices.Contains(f.run.FromSource, s.Name) {
+			sources[s.Name] = Source{Name: defaultBranch, Choice: Choice{Path: filepath.Join(f.dir, "sources", s.Name)}}
+		}
 	}
 	var steps []*step
 	var merged []string
 	for _, repo := range f.run.Repos {
+		if repo.merged() {
+			continue // in main
+		}
 		merged = append(merged, repo.Name)
 		orchestrator := main
 		if repo.Name == systemTests {
@@ -231,6 +238,9 @@ func (f *factory) sendBack(found []Finding, reason string) error {
 		if f.repo(finding.Repo) == nil {
 			return blocked{fmt.Errorf("%s, and fixing it needs a change in %q, which is not in the plan", reason, finding.Repo)}
 		}
+		if f.repo(finding.Repo).merged() {
+			return blocked{fmt.Errorf("%s, and fixing it needs a change in %s, whose pull request is already merged", reason, finding.Repo)}
+		}
 	}
 	if f.run.Rounds >= maxRounds {
 		f.run.Rounds = 0 // running again is a new chance
@@ -278,7 +288,7 @@ func (f *factory) exportForReview(ctx context.Context, failed []*step) (string, 
 	}
 	for name, checkout := range f.checkouts() {
 		commit := f.run.Base[name]
-		if repo := f.repo(name); repo != nil {
+		if repo := f.repo(name); repo != nil && !repo.merged() {
 			diff, err := gitOutput(ctx, repo.Worktree, "diff", commit, repo.Commit)
 			if err != nil {
 				return "", err
@@ -314,11 +324,19 @@ each. You can only read.
 
 Changed repositories, in the order in which they will be merged:
 `)
+	var before []string
 	for _, repo := range f.run.Repos {
+		if repo.merged() {
+			before = append(before, repo.Name+": "+repo.Title)
+			continue
+		}
 		fmt.Fprintf(&b, "- %s: %s\n", repo.Name, repo.Title)
 		if repo.Reply != "" {
 			fmt.Fprintf(&b, "  Its author was sent an earlier finding and answered, without changing anything: %s\n", strings.Join(strings.Fields(repo.Reply), " "))
 		}
+	}
+	if len(before) > 0 {
+		b.WriteString("\nThese parts of the change are merged already, so they are in the code but have no diff:\n" + bullets(before))
 	}
 	fmt.Fprintf(&b, `
 They are merged one at a time, and each is live as soon as it is merged, next to the old version of the others.
