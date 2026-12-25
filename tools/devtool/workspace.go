@@ -43,6 +43,7 @@ type Workspace struct {
 type E2E struct {
 	Command string `json:"command"` // relative to the orchestrator
 	Service string `json:"service"`
+	Tests   string `json:"tests"` // pattern of the files an agent may change to add tests
 }
 
 const defaultTag = "latest"

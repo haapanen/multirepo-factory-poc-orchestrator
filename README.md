@@ -86,6 +86,38 @@ you like.
 The tests run in the Playwright Docker image, which is about 2 GB the first time. Each service repository also
 has its own `./check`.
 
+## Factory
+
+The factory turns an issue in this repository into linked, tested pull requests. You approve the plan and you
+merge; it never merges.
+
+```bash
+./devtool factory setup     # once: create the labels
+./devtool factory run 12    # work on issue 12 until it needs you; run again to continue
+```
+
+1. Write an issue and add the label `factory:plan`. `run` posts a plan as a comment.
+2. Comment to change the plan, or add the label `factory:approved`. `run` then has an agent change each
+   repository, runs its `./check`, tests the whole system with `verify`, and opens the pull requests.
+3. Merge them in the order given. `run` then removes the worktrees and closes the issue.
+
+If something does not pass after three attempts, the issue gets the label `factory:blocked`. Everything is saved
+in `.devtool/factory/<issue>`: progress, prompts, answers and logs.
+
+It needs Linux or WSL with `bubblewrap` and `socat`, the GitHub CLI, and Claude Code, all logged in. Every
+service must be cloned.
+
+### What agents can do
+
+- Issues are public, so labels and comments only count from people with write access. An issue that is edited after
+  it was labelled stops the run.
+- The planning agent can only read. Building agents can write only in their own worktree, reach only the npm and
+  NuGet registries, and cannot see your home directory, your credentials or Docker.
+- Git, GitHub and the order of the steps are in the hands of devtool, not of an agent.
+- `./check` runs what the agent wrote, so it gets a sandbox too, but one with network access. A repository with
+  `"docker": true` in `factory.json` also gets the Docker socket, and code that can use Docker can get out of the
+  sandbox. This is the weakest spot; use it only where the tests need it.
+
 ## How it works
 
 - `services.json` lists the services and is shared by everyone.

@@ -13,4 +13,9 @@ or remove a test to make it pass; if a test is wrong, say so and explain why.
   that is in use (`./e2e/run`), so use unique titles and clean up.
 - Do not stop or switch the stack from `./devtool up`. It belongs to the developer.
 
-Each service repository has a `factory.json` with the command that checks it and the services it depends on.
+Each service repository has a `factory.json` with the command that checks it, the services it depends on, and
+whether the check needs Docker.
+
+The factory (`tools/devtool/factory*.go`) runs code written by agents, from issues anyone can write. When changing
+it, keep these true: agents never get credentials, the home directory or Docker; nothing they wrote runs outside a
+sandbox or container; and text from GitHub is used only when someone with write access approved it.
