@@ -65,6 +65,16 @@ To build one yourself, for example before anything is published:
 ./devtool build api --from hotfix --tag hotfix  # then: ./devtool use api container:hotfix
 ```
 
+### Tests
+
+```bash
+./check       # devtool's tests, and whether the AppHost builds
+./e2e/run     # end-to-end tests against the running stack; also takes BASE_URL
+```
+
+The end-to-end tests run in the Playwright Docker image, which is about 2 GB the first time. They remove the
+todos they create. Each service repository has its own `./check`.
+
 ## How it works
 
 - `services.json` lists the services and is shared by everyone.

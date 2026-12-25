@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Runs the end-to-end suite against a running stack, in the Playwright image so that no browser or Node
+# has to be installed. BASE_URL picks the stack (default http://localhost:5200); arguments go to Playwright.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+version="$(sed -n 's/.*"@playwright\/test": "\(.*\)".*/\1/p' package.json)"
+
+# Docker Desktop runs containers in its own VM, where localhost is not this machine.
+url="${BASE_URL:-http://localhost:5200}"
+if [[ "$(docker info -f '{{.OperatingSystem}}')" == *"Docker Desktop"* ]]; then
+  url="${url/localhost/host.docker.internal}"
+fi
+
+exec docker run --rm --init --ipc=host --network=host --user "$(id -u):$(id -g)" \
+  -e HOME=/tmp -e CI -e BASE_URL="$url" -v "$PWD:/e2e" -w /e2e "mcr.microsoft.com/playwright:v$version-noble" \
+  sh -c 'npm ci --no-audit --no-fund --silent && npx tsc && npx playwright test "$@"' run "$@"
