@@ -41,6 +41,16 @@ terminal. It notices the change and restarts, which takes about 15 seconds. The 
 
 Worktrees created with plain `git worktree add` show up too, wherever they are.
 
+### Seeing your changes
+
+Services running from a checkout pick up saved changes by themselves, in a few seconds:
+
+- React code hot reloads through Vite.
+- .NET code is applied by `dotnet watch`, which restarts the service when it has to.
+
+Code that only runs at startup is the exception. A new route in `TodoEndpoints.cs`, for example, does not
+appear until you restart that service from the Aspire dashboard.
+
 ### Images
 
 Each service repository has a GitHub Actions workflow that publishes its image to `ghcr.io`: `latest`
@@ -59,7 +69,7 @@ To build one yourself, for example before anything is published:
 
 - `services.json` lists the services and is shared by everyone.
 - `.devtool/state.json` holds your own choices and is not committed.
-- `AppHost/` reads both files. For each service it adds either a .NET project or a container to Aspire,
+- `AppHost/` reads both files. For each service it adds either `dotnet watch` on the project or a container to Aspire,
   under the same name and with the same configuration.
 - `tools/devtool/` is the CLI. It edits the state file and restarts the AppHost when that file changes.
 

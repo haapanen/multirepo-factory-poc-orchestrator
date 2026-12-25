@@ -22,7 +22,7 @@ builder.Build().Run();
 IResourceBuilder<IResourceWithEndpoints> AddApi(ServiceSource source)
 {
     return source.Path is { } path
-        ? Configure(builder.AddDotnetProject("api", Path.Combine(path, "src/TodoApi/TodoApi.csproj")))
+        ? Configure(AddProject("api", Path.Combine(path, "src/TodoApi")).WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS"))
         : Configure(AddImage("api", source).WithHttpEndpoint(targetPort: 8080));
 
     IResourceBuilder<T> Configure<T>(IResourceBuilder<T> resource)
@@ -36,7 +36,7 @@ IResourceBuilder<IResourceWithEndpoints> AddApi(ServiceSource source)
 void AddBackgroundService(ServiceSource source)
 {
     if (source.Path is { } path)
-        Configure(builder.AddDotnetProject("background-service", Path.Combine(path, "src/TodoArchiver/TodoArchiver.csproj")));
+        Configure(AddProject("background-service", Path.Combine(path, "src/TodoArchiver")));
     else
         Configure(AddImage("background-service", source));
 
@@ -50,7 +50,7 @@ void AddFrontend(ServiceSource source)
     if (source.Path is { } path)
     {
         var vite = builder.AddViteApp("frontend-vite", Path.Combine(path, "client"));
-        Configure(builder.AddDotnetProject("frontend", Path.Combine(path, "src/Gateway/Gateway.csproj")))
+        Configure(AddProject("frontend", Path.Combine(path, "src/Gateway")).WithHttpEndpoint(env: "ASPNETCORE_HTTP_PORTS"))
             .WithEnvironment("DevServerUrl", vite.GetEndpoint("http"))
             .WaitFor(vite);
     }
@@ -66,6 +66,16 @@ void AddFrontend(ServiceSource source)
         .WithReference(api.GetEndpoint("http")).WaitFor(api)
         .WithHttpHealthCheck("/health");
 }
+
+// Runs with `dotnet watch`, so saved changes are applied to the running service, or restart it when they
+// cannot be. Do not add --no-hot-reload: on a restart it orphans the old process, which keeps the port.
+IResourceBuilder<ExecutableResource> AddProject(string name, string directory) =>
+    builder.AddExecutable(name, "dotnet", directory, "watch", "--non-interactive", "run", "--no-launch-profile")
+        .WithEnvironment("ASPNETCORE_ENVIRONMENT", "Development")
+        .WithEnvironment("DOTNET_ENVIRONMENT", "Development")
+        .WithEnvironment("DOTNET_WATCH_SUPPRESS_BROWSER_REFRESH", "1")
+        .WithEnvironment("DOTNET_WATCH_RESTART_ON_RUDE_EDIT", "1")
+        .WithOtlpExporter();
 
 IResourceBuilder<ContainerResource> AddImage(string name, ServiceSource source) =>
     builder.AddContainer(name, source.Image, source.Tag).WithOtlpExporter();
