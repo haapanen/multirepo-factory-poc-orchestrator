@@ -138,13 +138,14 @@ in `run.json`, so deleting `.devtool/factory/<issue>` loses them.
 
 ### When main changes
 
-While its pull requests are open, the factory compares them with main of every repository. When main has changed, it
-merges main into the branches, tests every merge step again, has the whole reviewed again, and only then pushes.
+The factory compares its changes with main of every repository, before it tests the system and while the pull requests
+are open. When main has changed, it merges main into the branches, tests every merge step again, has the whole reviewed
+again, and only then pushes.
 
 - Conflicts go to the agent that wrote the change, and so does a merge without conflicts whose `./check` fails. The pull
   request then lists the commits to look at, and the issue gets a comment. If the agent cannot do it, the issue gets the
   label `factory:blocked`: resolve it in the pull request, push, and remove the label.
-- `watch` waits until main has been quiet for five minutes (`settleTime`). Merging the pull requests of one issue in
+- Once the pull requests are open, `watch` waits until main has been quiet for five minutes (`settleTime`). Merging the pull requests of one issue in
   order does not start an update of that issue.
 - What people push to the pull requests is kept. The factory stops if one of its worktrees has changes that were not
   pushed.
