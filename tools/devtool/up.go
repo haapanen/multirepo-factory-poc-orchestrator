@@ -1,0 +1,195 @@
+package main
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+	"time"
+)
+
+const (
+	statePollInterval = 500 * time.Millisecond
+	shutdownTimeout   = 30 * time.Second
+	portTimeout       = 20 * time.Second
+)
+
+// lockUp takes the lock held for as long as `devtool up` runs. ok is false when another one has it.
+func (w *Workspace) lockUp() (lock *os.File, ok bool, err error) {
+	path := filepath.Join(w.Root, ".devtool", "up.lock")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return nil, false, err
+	}
+	lock, err = os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lock.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return lock, true, nil
+}
+
+func (w *Workspace) isUp() bool {
+	lock, ok, err := w.lockUp()
+	if ok {
+		lock.Close()
+	}
+	return err == nil && !ok
+}
+
+// up runs the AppHost and restarts it whenever the saved choices change. Aspire's resource graph is
+// fixed once started, so switching a service means starting a new AppHost. Postgres stays up.
+func (w *Workspace) up() error {
+	lock, ok, err := w.lockUp()
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errors.New("already running; `./devtool use` switches it live")
+	}
+	defer lock.Close()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+
+	for first := true; ; first = false {
+		state := w.stateSnapshot()
+
+		var exited <-chan error
+		var cmd *exec.Cmd
+		env, err := w.preflight()
+		if err == nil {
+			err = w.waitForPorts()
+		}
+		if err == nil {
+			cmd, exited, err = w.startAppHost(env)
+		}
+		if err != nil {
+			if first {
+				return err
+			}
+			// Mid-session, a bad choice should not end `up`: the next switch can fix it.
+			fmt.Fprintln(os.Stderr, warnStyle.Render("Not started: "+err.Error()))
+			fmt.Fprintln(os.Stderr, "Waiting for another switch, or Ctrl+C to quit.")
+		}
+
+		switch reason, err := w.wait(state, exited, stop); reason {
+		case appHostExited:
+			return fmt.Errorf("the AppHost stopped by itself (%w)", err)
+		case stopRequested:
+			fmt.Println("\nStopping...")
+			stopAppHost(cmd, exited)
+			return nil
+		case stateChanged:
+			fmt.Println(titleStyle.Render("\nSources changed, restarting..."))
+			stopAppHost(cmd, exited)
+		}
+	}
+}
+
+// waitForPorts waits for the services' fixed ports. After a switch they are briefly still taken:
+// Aspire finishes stopping the old services in the background, after the AppHost has exited.
+func (w *Workspace) waitForPorts() error {
+	deadline := time.Now().Add(portTimeout)
+	for _, s := range w.Services {
+		if s.Port == 0 {
+			continue
+		}
+		for !portFree(s.Port) {
+			if time.Now().After(deadline) {
+				return fmt.Errorf("port %d (%s) is in use by another program", s.Port, s.Name)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	return nil
+}
+
+func portFree(port int) bool {
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		return false
+	}
+	listener.Close()
+	return true
+}
+
+func (w *Workspace) startAppHost(env []string) (*exec.Cmd, <-chan error, error) {
+	cmd := exec.Command("dotnet", "run", "--project", filepath.Join(w.Root, "AppHost"), "--launch-profile", "http")
+	cmd.Dir, cmd.Env = w.Root, env
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	// Own process group: Ctrl+C then reaches only devtool, which forwards it once.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, err
+	}
+	exited := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		if err == nil {
+			err = errors.New("exit status 0")
+		}
+		exited <- err
+	}()
+	return cmd, exited, nil
+}
+
+// stopAppHost interrupts the AppHost and waits for its whole process group. `dotnet run` is only the
+// outermost process and exits well before the AppHost has finished stopping the services.
+func stopAppHost(cmd *exec.Cmd, exited <-chan error) {
+	if cmd == nil {
+		return
+	}
+	group := -cmd.Process.Pid
+	_ = syscall.Kill(group, syscall.SIGINT)
+	for deadline := time.Now().Add(shutdownTimeout); syscall.Kill(group, 0) == nil; {
+		if time.Now().After(deadline) {
+			fmt.Fprintln(os.Stderr, "The AppHost did not stop in time, killing it.")
+			_ = syscall.Kill(group, syscall.SIGKILL)
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	<-exited
+}
+
+type wakeReason int
+
+const (
+	appHostExited wakeReason = iota
+	stopRequested
+	stateChanged
+)
+
+func (w *Workspace) wait(state []byte, exited <-chan error, stop <-chan os.Signal) (wakeReason, error) {
+	ticker := time.NewTicker(statePollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-exited:
+			return appHostExited, err
+		case <-stop:
+			return stopRequested, nil
+		case <-ticker.C:
+			if !bytes.Equal(state, w.stateSnapshot()) {
+				return stateChanged, nil
+			}
+		}
+	}
+}
+
+// stateSnapshot returns the raw state file; nil when there is none yet.
+func (w *Workspace) stateSnapshot() []byte {
+	data, _ := os.ReadFile(w.statePath())
+	return data
+}

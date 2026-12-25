@@ -1,0 +1,75 @@
+# multirepo-poc-orchestrator
+
+Runs a system made of several repositories. For each service you choose whether it runs from a
+published container image or from a local checkout, including any git worktree. This is the only
+repository you need to clone.
+
+| Service | Repository | What it does |
+|---|---|---|
+| frontend | multirepo-poc-frontend | YARP gateway and React todo app, http://localhost:5200 |
+| api | multirepo-poc-api | Todo CRUD API on Postgres, http://localhost:5210 |
+| background-service | multirepo-poc-background-service | Archives todos 30 seconds after completion |
+
+## Requirements
+
+- Linux, macOS or WSL
+- Docker, the .NET 10 SDK and Go 1.21 or newer (Go downloads the exact toolchain it needs)
+- Node 24 when the frontend runs locally. If another version is active, devtool uses one installed with nvm.
+
+## Usage
+
+```bash
+./devtool up
+```
+
+`up` prints a link to the Aspire dashboard. Leave it running, and switch services from another
+terminal. It notices the change and restarts, which takes about 15 seconds. The database keeps running.
+
+```bash
+./devtool                                       # interactive picker
+./devtool status                                # what runs from where
+
+./devtool clone api                             # clone next to this repository
+./devtool use api local                         # run the main checkout
+./devtool worktree add frontend hotfix --use    # create ../multirepo-poc-frontend-hotfix and run it
+./devtool use frontend hotfix                   # switch to an existing worktree
+./devtool use frontend container                # back to the image
+./devtool use frontend container:pr-12          # image built from pull request 12
+./devtool worktree remove frontend hotfix       # delete the worktree, keep the branch
+```
+
+Worktrees created with plain `git worktree add` show up too, wherever they are.
+
+### Images
+
+Each service repository has a GitHub Actions workflow that publishes its image to `ghcr.io`: `latest`
+from main, `pr-<number>` from pull requests. New ghcr.io packages are private. Make them public, or run
+`docker login ghcr.io`.
+
+An image that already exists locally is not pulled again. Use `./devtool pull api` to update it.
+To build one yourself, for example before anything is published:
+
+```bash
+./devtool build all
+./devtool build api --from hotfix --tag hotfix  # then: ./devtool use api container:hotfix
+```
+
+## How it works
+
+- `services.json` lists the services and is shared by everyone.
+- `.devtool/state.json` holds your own choices and is not committed.
+- `AppHost/` reads both files. For each service it adds either a .NET project or a container to Aspire,
+  under the same name and with the same configuration.
+- `tools/devtool/` is the CLI. It edits the state file and restarts the AppHost when that file changes.
+
+You can also start the AppHost from an IDE. It uses the same choices, but does not restart on a switch.
+
+To add a service, add it to `services.json` and describe how to run it in `AppHost/Program.cs`.
+
+## Good to know
+
+- On start, the Aspire CLI creates a localhost HTTPS development certificate and adds it to your trusted
+  certificates. The services themselves use plain HTTP.
+- All sources share one database. A migration from a worktree stays applied after you switch back.
+- Postgres keeps running after `up` stops. To reset the data, remove its container and then the volume:
+  `docker volume rm multirepo-poc-postgres`.

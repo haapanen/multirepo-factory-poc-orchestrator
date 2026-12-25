@@ -1,0 +1,8 @@
+bin/
+obj/
+.vs/
+.idea/
+*.user
+
+# Per-developer: which source each service runs from, plus the built devtool binary
+.devtool/
