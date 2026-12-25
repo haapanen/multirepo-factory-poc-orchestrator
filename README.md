@@ -98,11 +98,17 @@ merge; it never merges.
 
 1. Write an issue and add the label `factory:plan`. `run` posts a plan as a comment.
 2. Comment to change the plan, or add the label `factory:approved`. `run` then has an agent change each
-   repository, runs its `./check`, tests the whole system with `verify`, and opens the pull requests.
-3. Merge them in the order given. `run` then removes the worktrees and closes the issue.
+   repository and runs its `./check`. It tests the whole system as it will be after each merge, has an agent that
+   wrote none of it review the result, and opens the pull requests.
+3. Merge them in the order given. `run` then removes the worktrees and closes the issue, unless your own stack still
+   runs from one of the worktrees.
 
-If something does not pass after three attempts, the issue gets the label `factory:blocked`. Everything is saved
-in `.devtool/factory/<issue>`: progress, prompts, answers and logs.
+A failed system test is tried once more, and then an agent looks for the cause. That, and what the review finds, goes
+back to the agent of the repository responsible, and everything is tested and reviewed again. Remarks that do not need
+a fix end up in the pull request.
+
+If a check does not pass after three attempts, or the system or the review after three rounds of fixes, the issue gets
+the label `factory:blocked`. Everything is saved in `.devtool/factory/<issue>`: progress, prompts, answers and logs.
 
 It needs Linux or WSL with `bubblewrap` and `socat`, the GitHub CLI, and Claude Code, all logged in. Every
 service must be cloned.
@@ -111,8 +117,8 @@ service must be cloned.
 
 - Issues are public, so labels and comments only count from people with write access. An issue that is edited after
   it was labelled stops the run.
-- The planning agent can only read. Building agents can write only in their own worktree, reach only the npm and
-  NuGet registries, and cannot see your home directory, your credentials or Docker.
+- The agents that plan, review and look for causes can only read. Building agents can write only in their own
+  worktree, reach only the npm and NuGet registries, and cannot see your home directory, your credentials or Docker.
 - Git, GitHub and the order of the steps are in the hands of devtool, not of an agent.
 - `./check` runs what the agent wrote, so it gets a sandbox too, but one with network access. A repository with
   `"docker": true` in `factory.json` also gets the Docker socket, and code that can use Docker can get out of the

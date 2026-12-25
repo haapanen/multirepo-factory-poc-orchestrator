@@ -60,7 +60,7 @@ const buildSchema = `{
   "type": "object", "additionalProperties": false, "required": ["title", "summary"],
   "properties": {
     "title": {"type": "string", "description": "Commit and pull request title, imperative, at most 70 characters"},
-    "summary": {"type": "string", "description": "What changed and why, for the reviewer. Short, plain markdown."}
+    "summary": {"type": "string", "description": "What the whole change in this repository does and why, for its reviewer. Short, plain markdown. Leave out what you ran, tested or could not test: that is reported separately."}
   }
 }`
 
@@ -154,6 +154,8 @@ You work in a sandbox:
 - Do not commit. Leave the changes in the working tree, without temporary files.
 - Do not weaken or remove existing tests, and do not change ./check, factory.json or .github, unless the task says so.
 - Do only your task.
+- Your title and summary go into the commit and the pull request as they are. Do not mention this sandbox or your work
+  process in them.
 `)
 	return b.String()
 }

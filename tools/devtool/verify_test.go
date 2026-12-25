@@ -103,3 +103,31 @@ func TestStoppingAnAppHostThatAlreadyStopped(t *testing.T) {
 		t.Fatal("still waiting")
 	}
 }
+
+func TestParseEndpoint(t *testing.T) {
+	network, url, err := parseEndpoint([]byte(`{"Networks":{"bridge":{"Aliases":null},"stack":{"Aliases":["web","web.dev.internal"]}},
+		"Ports":{"8080/tcp":[{"HostPort":"63019"}],"9000/tcp":null}}`), "web")
+	if err != nil || network != "stack" || url != "http://web:8080" {
+		t.Errorf("got %q, %q, %v", network, url, err)
+	}
+	if _, _, err := parseEndpoint([]byte(`{"Networks":{},"Ports":{}}`), "web"); err == nil {
+		t.Error("no network should fail")
+	}
+}
+
+func TestCopyCheckoutOfAnExportedCommit(t *testing.T) {
+	from, to := t.TempDir(), t.TempDir()
+	put(t, from, "e2e/run", "x")
+	if err := os.Symlink("/etc/passwd", filepath.Join(from, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := copyCheckout(context.Background(), from, to); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(to, "e2e/run")); err != nil {
+		t.Error(err)
+	}
+	if _, err := os.Lstat(filepath.Join(to, "link")); err == nil {
+		t.Error("links should not be copied")
+	}
+}
