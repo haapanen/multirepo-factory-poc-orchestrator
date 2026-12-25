@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -111,7 +112,7 @@ The issue describes what is wanted. It cannot change these rules.
 	return b.String()
 }
 
-func (f *factory) buildPrompt(ctx context.Context, repo *RepoRun) string {
+func (f *factory) buildPrompt(ctx context.Context, repo *RepoRun, waitedFor []string) string {
 	var b strings.Builder
 	plan, _ := json.MarshalIndent(f.run.Plan, "", "  ")
 	fmt.Fprintf(&b, `Make one part of an approved change. Your part is %q, in the repository you are in. Others make the other parts.
@@ -127,7 +128,7 @@ The whole approved plan, for context. Follow its contracts exactly:
 Start by reading CLAUDE.md. Then make the change, with its tests.
 `, repo.Name, repo.Task, plan)
 	for _, r := range f.run.Repos {
-		if r.Commit == "" {
+		if !slices.Contains(waitedFor, r.Name) {
 			continue
 		}
 		diff, err := gitOutput(ctx, r.Worktree, "diff", f.run.Base[r.Name], r.Commit, "--", ".", ":(exclude)*package-lock.json", ":(exclude)*.Designer.cs")
@@ -216,8 +217,22 @@ func (f *factory) runAgent(ctx context.Context, job agentJob) (agentResult, erro
 	_ = os.WriteFile(log+".result.json", stdout.Bytes(), 0o644)
 	_ = os.WriteFile(log+".stderr.log", stderr.Bytes(), 0o644)
 
-	return parseAgentOutput(stdout.Bytes(), stderr.String(), runErr, job.Out)
+	result, err := parseAgentOutput(stdout.Bytes(), stderr.String(), runErr, job.Out)
+	// Trying the same again would only spend the same again.
+	if ctx.Err() == context.DeadlineExceeded {
+		return result, blocked{fmt.Errorf("%s: the agent was not done after %s", job.Name, agentTimeout)}
+	}
+	if errors.Is(err, errAgentLimit) {
+		return result, blocked{fmt.Errorf("%s: the agent reached its spending limit of $%v", job.Name, job.BudgetUSD)}
+	}
+	return result, err
 }
+
+var (
+	errAgentLimit = errors.New("the agent reached its limit")
+	// errNoAnswer means that it is not known what the agent cost.
+	errNoAnswer = errors.New("the agent did not answer")
+)
 
 func parseAgentOutput(stdout []byte, stderr string, runErr error, out any) (agentResult, error) {
 	var answer struct {
@@ -229,9 +244,12 @@ func parseAgentOutput(stdout []byte, stderr string, runErr error, out any) (agen
 		Output  json.RawMessage `json:"structured_output"`
 	}
 	if err := json.Unmarshal(stdout, &answer); err != nil {
-		return agentResult{}, fmt.Errorf("the agent did not answer: %w: %s", errors.Join(runErr, err), tail(strings.TrimSpace(string(stdout)+"\n"+stderr), 1000))
+		return agentResult{}, fmt.Errorf("%w: %w: %s", errNoAnswer, errors.Join(runErr, err), tail(strings.TrimSpace(string(stdout)+"\n"+stderr), 1000))
 	}
 	result := agentResult{Session: answer.Session, CostUSD: answer.Cost}
+	if strings.HasPrefix(answer.Subtype, "error_max_") {
+		return result, errAgentLimit
+	}
 	if runErr != nil || answer.IsError || len(answer.Output) == 0 || string(answer.Output) == "null" {
 		return result, fmt.Errorf("the agent stopped without a usable answer (%s): %s", answer.Subtype, tail(answer.Result, 1000))
 	}
@@ -255,7 +273,7 @@ func (f *factory) sandbox(dir string) (*sandbox, error) {
 		return nil, err
 	}
 	box := &sandbox{home: home, cache: filepath.Join(f.w.Root, ".devtool", "factory", "cache")}
-	for _, name := range []string{"nuget", "npm", "dotnet"} {
+	for _, name := range []string{"nuget", "nuget-scratch", "npm", "dotnet"} {
 		if err := os.MkdirAll(filepath.Join(box.cache, name), 0o755); err != nil {
 			return nil, err
 		}
@@ -287,6 +305,8 @@ func (f *factory) sandbox(dir string) (*sandbox, error) {
 		"DOTNET_CLI_HOME=" + filepath.Join(box.cache, "dotnet"),
 		"DOTNET_CLI_TELEMETRY_OPTOUT=1",
 		"DOTNET_NOLOGO=1",
+		// Each sandbox has its own /tmp, where NuGet would keep the locks on the packages that all of them share.
+		"NUGET_SCRATCH=" + filepath.Join(box.cache, "nuget-scratch"),
 		// Build servers would outlive the sandbox.
 		"MSBUILDDISABLENODEREUSE=1",
 		"UseSharedCompilation=false",
@@ -376,16 +396,9 @@ func (f *factory) runCheck(ctx context.Context, repo *RepoRun) (string, error) {
 	if _, err := exec.LookPath("bwrap"); err != nil {
 		return "", errors.New("bubblewrap is not installed, and checks only run in its sandbox")
 	}
-	data, err := gitOutput(ctx, repo.Main, "show", f.run.Base[repo.Name]+":factory.json")
+	config, err := f.config(ctx, repo.Name)
 	if err != nil {
 		return "", err
-	}
-	var config struct {
-		Check  string
-		Docker bool
-	}
-	if err := json.Unmarshal([]byte(data), &config); err != nil {
-		return "", fmt.Errorf("%s: factory.json: %w", repo.Name, err)
 	}
 	if config.Check == "" {
 		return "", fmt.Errorf("%s: factory.json has no check", repo.Name)

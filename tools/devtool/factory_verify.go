@@ -16,7 +16,8 @@ import (
 // of it reviews the whole. What they find goes back to the repository responsible.
 
 const (
-	parallelStacks = 2 // each needs about 1.5 GB of memory
+	// On the whole machine. Measured with all images built from source: 1.7 GB of memory for one, 2.7 GB for two.
+	parallelStacks = 2
 
 	severityBlocking = "blocking"
 	severityNote     = "note"
@@ -95,7 +96,8 @@ func (f *factory) verifySystem(ctx context.Context) (bool, error) {
 	// Once more, so that a hiccup of this machine does not send an agent looking for a bug that is not there.
 	// One confirmed failure is enough: later steps contain the same change.
 	for len(failed) > 0 {
-		fmt.Printf("  Trying again %s...\n", failed[0].Name)
+		f.printf("  Trying again %s...\n", failed[0].Name)
+		f.run.Retries.SystemTests++
 		if err := f.runSteps(ctx, failed[:1], 2); err != nil {
 			return false, err
 		}
@@ -116,7 +118,7 @@ func (f *factory) verifySystem(ctx context.Context) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	fmt.Println("  Finding the cause...")
+	f.printf("  Finding the cause...\n")
 	found, err := f.ask(ctx, "cause", dir, f.causePrompt(failed))
 	if err != nil {
 		return false, err
@@ -135,18 +137,24 @@ func (f *factory) verifySystem(ctx context.Context) (bool, error) {
 func (f *factory) runSteps(ctx context.Context, steps []*step, attempt int) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	slots := make(chan struct{}, parallelStacks)
+	var slots []string
+	for i := range parallelStacks {
+		slots = append(slots, fmt.Sprintf("stack-%d", i+1))
+	}
 	errs := make([]error, len(steps))
 	var wg sync.WaitGroup
 	for i, s := range steps {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			slots <- struct{}{}
-			defer func() { <-slots }()
-			if ctx.Err() != nil {
+			unlock, err := f.w.lock(ctx, slots...)
+			if err != nil {
+				if ctx.Err() == nil {
+					errs[i] = err
+				}
 				return
 			}
+			defer unlock()
 			started := time.Now()
 			log, err := os.Create(filepath.Join(f.dir, fmt.Sprintf("verify-%d-%s.log", attempt, slugify(s.Name))))
 			if err != nil {
@@ -158,9 +166,9 @@ func (f *factory) runSteps(ctx context.Context, steps []*step, attempt int) erro
 			var failure *verifyFailure
 			switch {
 			case s.err == nil:
-				fmt.Printf("  Passed %s (%s)\n", s.Name, time.Since(started).Round(time.Second))
+				f.printf("  Passed %s (%s)\n", s.Name, time.Since(started).Round(time.Second))
 			case errors.As(s.err, &failure):
-				fmt.Println(warnStyle.Render("  Failed " + s.Name + ": " + firstLine(s.err.Error())))
+				f.printf("%s\n", warnStyle.Render("  Failed "+s.Name+": "+firstLine(s.err.Error())))
 			default:
 				errs[i] = s.err
 				cancel()
@@ -187,7 +195,7 @@ func (f *factory) review(ctx context.Context) (bool, error) {
 		repo.Notes = nil
 	}
 	for _, finding := range found {
-		fmt.Printf("  %s, %s: %s\n", finding.Severity, finding.Repo, firstLine(finding.Problem))
+		f.printf("  %s, %s: %s\n", finding.Severity, finding.Repo, firstLine(finding.Problem))
 		if finding.Severity == severityBlocking {
 			blocking = append(blocking, finding)
 		} else if repo := f.repo(finding.Repo); repo != nil {
@@ -232,6 +240,7 @@ func (f *factory) sendBack(found []Finding, reason string) error {
 		return blocked{fmt.Errorf("%s, also after %d rounds of fixes", reason, maxRounds)}
 	}
 	f.run.Rounds++
+	f.run.Retries.Rounds++
 	for _, repo := range f.run.Repos {
 		var problems []string
 		for _, finding := range found {

@@ -77,7 +77,7 @@ To build one yourself, for example before anything is published:
 
 `verify` starts a temporary stack with its own ports and an empty database, tests it and removes it. It takes
 about a minute and a half, does not touch the stack from `up`, and can run several times at once; each needs
-about 1.5 GB of memory. Services you do not name run the newest image from the registry, whatever `use` says.
+about 1.7 GB of memory. Services you do not name run the newest image from the registry, whatever `use` says.
 Checkouts are built into an image first, uncommitted changes included.
 
 Logs of every service, and browser traces of failed tests, are kept in `.devtool/verify`. Delete them whenever
@@ -93,14 +93,18 @@ merge; it never merges.
 
 ```bash
 ./devtool factory setup     # once: create the labels
-./devtool factory run 12    # work on issue 12 until it needs you; run again to continue
+./devtool factory watch     # work on every labelled issue, until you stop it
+./devtool factory status    # what it is doing, what it needs from you, and how it has done so far
+./devtool factory run 12    # or work on issue 12 only, until it needs you; run again to continue
 ```
 
-1. Write an issue and add the label `factory:plan`. `run` posts a plan as a comment.
-2. Comment to change the plan, or add the label `factory:approved`. `run` then has an agent change each
-   repository and runs its `./check`. It tests the whole system as it will be after each merge, has an agent that
-   wrote none of it review the result, and opens the pull requests.
-3. Merge them in the order given. `run` then removes the worktrees and closes the issue, unless your own stack still
+With `watch` running, labels and merges are all it needs from you. It looks at GitHub every minute.
+
+1. Write an issue and add the label `factory:plan`. The factory posts a plan as a comment.
+2. Comment to change the plan, or add the label `factory:approved`. An agent then changes each
+   repository, and the factory runs its `./check`. It tests the whole system as it will be after each merge, has an
+   agent that wrote none of it review the result, and opens the pull requests.
+3. Merge them in the order given. The factory then removes the worktrees and closes the issue, unless your own stack still
    runs from one of the worktrees.
 
 A failed system test is tried once more, and then an agent looks for the cause. That, and what the review finds, goes
@@ -108,10 +112,29 @@ back to the agent of the repository responsible, and everything is tested and re
 a fix end up in the pull request.
 
 If a check does not pass after three attempts, or the system or the review after three rounds of fixes, the issue gets
-the label `factory:blocked`. Everything is saved in `.devtool/factory/<issue>`: progress, prompts, answers and logs.
+the label `factory:blocked`. Remove the label to let `watch` try again. Everything is saved in
+`.devtool/factory/<issue>`: progress, prompts, answers and logs.
 
 It needs Linux or WSL with `bubblewrap` and `socat`, the GitHub CLI, and Claude Code, all logged in. Every
 service must be cloned.
+
+### Several at once
+
+- `watch` works on two issues at the same time. One that waits for you does not count.
+- Repositories of one issue are built at the same time, unless one depends on the other according to `dependsOn` in
+  `factory.json`. Those are built in merge order.
+- At most two test stacks of the factory run at once, over all issues and terminals. One uses 1.7 GB of memory at its
+  peak and two use 2.7 GB, with every image built from source. The limits are `parallelIssues` and `parallelStacks` in
+  `tools/devtool`.
+- Each issue is tested against main, not against the pull requests of other issues. If two change the same code, merge
+  one, and expect to resolve conflicts in the other.
+
+`watch` tries again by itself after a failure that may pass, such as no network. It stops and labels the issue when
+agents fail three times in a row or reach their spending limit.
+
+`status` shows the cost, the time worked and the retries of each issue. It also counts how many pull requests were
+merged as they were, changed by someone after the factory opened them, or closed without merging. Those numbers are
+in `run.json`, so deleting `.devtool/factory/<issue>` loses them.
 
 ### What agents can do
 
