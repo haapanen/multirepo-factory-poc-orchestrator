@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the end-to-end suite against a running stack, in the Playwright image so that no browser or Node
-# has to be installed. BASE_URL picks the stack (default http://localhost:5200); arguments go to Playwright.
+# has to be installed. BASE_URL picks the stack (default http://localhost:5200), E2E_OUTPUT where to put
+# traces of failed tests (default test-results). Arguments go to Playwright.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
 version="$(sed -n 's/.*"@playwright\/test": "\(.*\)".*/\1/p' package.json)"
@@ -11,6 +12,9 @@ if [[ "$(docker info -f '{{.OperatingSystem}}')" == *"Docker Desktop"* ]]; then
   url="${url/localhost/host.docker.internal}"
 fi
 
+output="${E2E_OUTPUT:-$PWD/test-results}"
+mkdir -p "$output" # otherwise Docker creates it, owned by root
+
 exec docker run --rm --init --ipc=host --network=host --user "$(id -u):$(id -g)" \
-  -e HOME=/tmp -e CI -e BASE_URL="$url" -v "$PWD:/e2e" -w /e2e "mcr.microsoft.com/playwright:v$version-noble" \
-  sh -c 'npm ci --no-audit --no-fund --silent && npx tsc && npx playwright test "$@"' run "$@"
+  -e HOME=/tmp -e CI -e BASE_URL="$url" -v "$PWD:/e2e" -v "$output:/output" -w /e2e "mcr.microsoft.com/playwright:v$version-noble" \
+  sh -c 'npm ci --no-audit --no-fund --silent && npx tsc && npx playwright test --output /output/traces "$@"' run "$@"

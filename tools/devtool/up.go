@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -89,7 +90,7 @@ func (w *Workspace) up() error {
 			return nil
 		}
 		if err == nil {
-			cmd, exited, err = w.startAppHost(env)
+			cmd, exited, err = w.startAppHost(env, os.Stdout)
 		}
 		if err != nil {
 			if first {
@@ -187,10 +188,17 @@ func (w *Workspace) stopUp() error {
 	return w.waitForPorts(nil)
 }
 
-func (w *Workspace) startAppHost(env []string) (*exec.Cmd, <-chan error, error) {
-	cmd := exec.Command("dotnet", "run", "--project", filepath.Join(w.Root, "AppHost"), "--launch-profile", "http")
+func (w *Workspace) startAppHost(env []string, out io.Writer) (*exec.Cmd, <-chan error, error) {
+	args := []string{"run", "--project", filepath.Join(w.Root, "AppHost")}
+	if w.Stack == "" {
+		args = append(args, "--launch-profile", "http")
+	} else {
+		args = append(args, "--no-launch-profile") // its ports are fixed
+		env = append(env, w.stackEnv()...)
+	}
+	cmd := exec.Command("dotnet", args...)
 	cmd.Dir, cmd.Env = w.Root, env
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	cmd.Stdout, cmd.Stderr = out, out
 	// Own process group: Ctrl+C then reaches only devtool, which forwards it once.
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
@@ -203,6 +211,7 @@ func (w *Workspace) startAppHost(env []string) (*exec.Cmd, <-chan error, error) 
 			err = errors.New("exit status 0")
 		}
 		exited <- err
+		close(exited) // so that stopAppHost does not wait forever after someone else received it
 	}()
 	return cmd, exited, nil
 }

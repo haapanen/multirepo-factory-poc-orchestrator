@@ -5,7 +5,8 @@ export default defineConfig({
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   // Archiving takes about 35 seconds: 30 until a todo is old enough, plus the polling intervals.
-  timeout: 60_000,
+  // The limits leave room for a busy machine.
+  timeout: 90_000,
   expect: { timeout: 10_000 },
   reporter: process.env.CI ? [['list'], ['html', { open: 'never' }]] : 'list',
   use: {

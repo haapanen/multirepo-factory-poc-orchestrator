@@ -2,13 +2,17 @@ var builder = DistributedApplication.CreateBuilder(args);
 var root = Path.GetFullPath("..", builder.AppHostDirectory);
 var workspace = new Workspace(root);
 
-// Persistent, so switching a service does not restart the database or lose data.
-var db = builder.AddPostgres("postgres")
-    .WithDataVolume("multirepo-factory-poc-postgres")
-    .WithLifetime(ContainerLifetime.Persistent)
-    // Lets `devtool down` find the container that belongs to this checkout.
-    .WithContainerRuntimeArgs("--label", $"multirepo-factory-poc.root={root}")
-    .AddDatabase("todos");
+var postgres = builder.AddPostgres("postgres");
+if (workspace.Stack is null)
+    // Persistent, so switching a service does not restart the database or lose data.
+    postgres.WithDataVolume("multirepo-factory-poc-postgres")
+        .WithLifetime(ContainerLifetime.Persistent)
+        // Lets `devtool down` find the container that belongs to this checkout.
+        .WithContainerRuntimeArgs("--label", $"multirepo-factory-poc.root={root}");
+else
+    // A temporary stack keeps its data in memory, so it starts empty and leaves no volume behind.
+    AddStackLabels(postgres).WithContainerRuntimeArgs("--tmpfs", "/var/lib/postgresql");
+var db = postgres.AddDatabase("todos");
 
 var api = AddApi(workspace["api"]);
 AddBackgroundService(workspace["background-service"]);
@@ -78,4 +82,9 @@ IResourceBuilder<ExecutableResource> AddProject(string name, string directory) =
         .WithOtlpExporter();
 
 IResourceBuilder<ContainerResource> AddImage(string name, ServiceSource source) =>
-    builder.AddContainer(name, source.Image, source.Tag).WithOtlpExporter();
+    AddStackLabels(builder.AddContainer(name, source.Image, source.Tag).WithOtlpExporter());
+
+// Lets devtool collect the logs of a temporary stack, and remove whatever is left of it.
+IResourceBuilder<T> AddStackLabels<T>(IResourceBuilder<T> container) where T : ContainerResource =>
+    workspace.Stack is null ? container : container.WithContainerRuntimeArgs(
+        "--label", $"devtool.stack={workspace.Stack}", "--label", $"devtool.service={container.Resource.Name}");

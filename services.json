@@ -20,5 +20,9 @@
       "directory": "../multirepo-factory-poc-background-service",
       "image": "ghcr.io/haapanen/multirepo-factory-poc-background-service"
     }
-  ]
+  ],
+  "e2e": {
+    "command": "./e2e/run",
+    "service": "frontend"
+  }
 }

@@ -42,7 +42,7 @@ func rootCommand(w *Workspace) *cobra.Command {
 		},
 	}
 	root.AddCommand(upCommand(w), downCommand(w), statusCommand(w), useCommand(w), worktreeCommand(w),
-		cloneCommand(w), buildCommand(w), pullCommand(w))
+		cloneCommand(w), buildCommand(w), pullCommand(w), verifyCommand(w))
 	return root
 }
 
