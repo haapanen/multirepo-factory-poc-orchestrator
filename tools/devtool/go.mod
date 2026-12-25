@@ -1,4 +1,4 @@
-module github.com/haapanen/multirepo-poc-orchestrator/tools/devtool
+module github.com/haapanen/multirepo-factory-poc-orchestrator/tools/devtool
 
 go 1.26.0
 

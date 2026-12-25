@@ -4,10 +4,10 @@ var workspace = new Workspace(root);
 
 // Persistent, so switching a service does not restart the database or lose data.
 var db = builder.AddPostgres("postgres")
-    .WithDataVolume("multirepo-poc-postgres")
+    .WithDataVolume("multirepo-factory-poc-postgres")
     .WithLifetime(ContainerLifetime.Persistent)
     // Lets `devtool down` find the container that belongs to this checkout.
-    .WithContainerRuntimeArgs("--label", $"multirepo-poc.root={root}")
+    .WithContainerRuntimeArgs("--label", $"multirepo-factory-poc.root={root}")
     .AddDatabase("todos");
 
 var api = AddApi(workspace["api"]);

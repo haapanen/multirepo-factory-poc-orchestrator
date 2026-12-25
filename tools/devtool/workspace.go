@@ -156,7 +156,7 @@ func containerSource(s Service, tag string) Source {
 	return src
 }
 
-// worktreeName shortens ../multirepo-poc-api-hotfix to "hotfix".
+// worktreeName shortens ../multirepo-factory-poc-api-hotfix to "hotfix".
 func worktreeName(main, path string) string {
 	base := filepath.Base(path)
 	if short, ok := strings.CutPrefix(base, filepath.Base(main)+"-"); ok && short != "" {

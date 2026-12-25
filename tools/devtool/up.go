@@ -153,7 +153,7 @@ func (w *Workspace) down() error {
 		}
 	}
 
-	out, err := exec.Command("docker", "ps", "-q", "--filter", "label=multirepo-poc.root="+w.Root).Output()
+	out, err := exec.Command("docker", "ps", "-q", "--filter", "label=multirepo-factory-poc.root="+w.Root).Output()
 	if err != nil {
 		return fmt.Errorf("listing containers: %w", err)
 	}

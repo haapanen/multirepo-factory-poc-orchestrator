@@ -2,23 +2,23 @@
   "services": [
     {
       "name": "frontend",
-      "repo": "git@github.com:haapanen/multirepo-poc-frontend.git",
-      "directory": "../multirepo-poc-frontend",
-      "image": "ghcr.io/haapanen/multirepo-poc-frontend",
+      "repo": "git@github.com:haapanen/multirepo-factory-poc-frontend.git",
+      "directory": "../multirepo-factory-poc-frontend",
+      "image": "ghcr.io/haapanen/multirepo-factory-poc-frontend",
       "port": 5200
     },
     {
       "name": "api",
-      "repo": "git@github.com:haapanen/multirepo-poc-api.git",
-      "directory": "../multirepo-poc-api",
-      "image": "ghcr.io/haapanen/multirepo-poc-api",
+      "repo": "git@github.com:haapanen/multirepo-factory-poc-api.git",
+      "directory": "../multirepo-factory-poc-api",
+      "image": "ghcr.io/haapanen/multirepo-factory-poc-api",
       "port": 5210
     },
     {
       "name": "background-service",
-      "repo": "git@github.com:haapanen/multirepo-poc-background-service.git",
-      "directory": "../multirepo-poc-background-service",
-      "image": "ghcr.io/haapanen/multirepo-poc-background-service"
+      "repo": "git@github.com:haapanen/multirepo-factory-poc-background-service.git",
+      "directory": "../multirepo-factory-poc-background-service",
+      "image": "ghcr.io/haapanen/multirepo-factory-poc-background-service"
     }
   ]
 }

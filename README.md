@@ -1,4 +1,4 @@
-# multirepo-poc-orchestrator
+# multirepo-factory-poc-orchestrator
 
 Runs a system made of several repositories. For each service you choose whether it runs from a
 published container image or from a local checkout, including any git worktree. This is the only
@@ -6,9 +6,9 @@ repository you need to clone.
 
 | Service | Repository | What it does |
 |---|---|---|
-| frontend | multirepo-poc-frontend | YARP gateway and React todo app, http://localhost:5200 |
-| api | multirepo-poc-api | Todo CRUD API on Postgres, http://localhost:5210 |
-| background-service | multirepo-poc-background-service | Archives todos 30 seconds after completion |
+| frontend | multirepo-factory-poc-frontend | YARP gateway and React todo app, http://localhost:5200 |
+| api | multirepo-factory-poc-api | Todo CRUD API on Postgres, http://localhost:5210 |
+| background-service | multirepo-factory-poc-background-service | Archives todos 30 seconds after completion |
 
 ## Requirements
 
@@ -32,7 +32,7 @@ terminal. It notices the change and restarts, which takes about 15 seconds. The 
 
 ./devtool clone api                             # clone next to this repository
 ./devtool use api local                         # run the main checkout
-./devtool worktree add frontend hotfix --use    # create ../multirepo-poc-frontend-hotfix and run it
+./devtool worktree add frontend hotfix --use    # create ../multirepo-factory-poc-frontend-hotfix and run it
 ./devtool use frontend hotfix                   # switch to an existing worktree
 ./devtool use frontend container                # back to the image
 ./devtool use frontend container:pr-12          # image built from pull request 12
@@ -84,4 +84,4 @@ To add a service, add it to `services.json` and describe how to run it in `AppHo
 - All sources share one database. A migration from a worktree stays applied after you switch back.
 - Ctrl+C in `up` stops the services but leaves Postgres running. `./devtool down` stops both and keeps the data.
 - To reset the data, run `./devtool down`, remove the Postgres container, then
-  `docker volume rm multirepo-poc-postgres`.
+  `docker volume rm multirepo-factory-poc-postgres`.

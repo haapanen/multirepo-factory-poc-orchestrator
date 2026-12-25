@@ -112,7 +112,7 @@ func useCommand(w *Workspace) *cobra.Command {
 		Use:   "use <service|all> <source>",
 		Short: "Switch a service to a container image, the main checkout or a worktree",
 		Example: `  devtool use api local              main checkout
-  devtool use frontend hotfix        worktree ../multirepo-poc-frontend-hotfix
+  devtool use frontend hotfix        worktree ../multirepo-factory-poc-frontend-hotfix
   devtool use api container          published image, latest tag
   devtool use api container:pr-12    published image, specific tag
   devtool use all container`,
