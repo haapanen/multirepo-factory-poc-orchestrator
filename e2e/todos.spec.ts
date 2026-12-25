@@ -2,9 +2,15 @@ import { randomUUID } from 'node:crypto'
 import { expect, test as base, type APIRequestContext } from '@playwright/test'
 
 // Runs against a live stack that may hold other todos, so every test uses a unique title and cleans up.
-const test = base.extend<{ title: string }>({
+const test = base.extend<{ title: string; controlTitle: string }>({
   title: async ({ request }, use) => {
     const title = `e2e ${randomUUID()}`
+    await use(title)
+    await removeByTitle(request, title)
+  },
+  // For a second todo. Neither title contains the other, because names match on substrings.
+  controlTitle: async ({ request }, use) => {
+    const title = `e2e control ${randomUUID()}`
     await use(title)
     await removeByTitle(request, title)
   },
@@ -73,4 +79,45 @@ test('a completed todo is archived and can be reopened', async ({ page, request,
   const archived = page.getByRole('listitem').filter({ hasText: title })
   await archived.getByRole('button', { name: 'Reopen' }).click()
   await expect(checkbox).not.toBeChecked()
+})
+
+test('a pinned todo is not archived until it is unpinned', async ({ page, request, title, controlTitle }) => {
+  // Waits for archiving twice.
+  test.setTimeout(150_000)
+
+  // The pinned todo is created and completed first, so it is due for archiving no later than the control todo.
+  for (const name of [title, controlTitle]) {
+    const created = await request.post('/api/todos', { data: { title: name } })
+    expect(created.status()).toBe(201)
+  }
+
+  // Exact, because "Unpin X" also contains "pin X".
+  const item = page.getByRole('listitem').filter({ hasText: title })
+  await item.getByRole('button', { name: `Pin ${title}`, exact: true }).click()
+  const mark = item.getByText('Pinned', { exact: true })
+  await expect(mark).toBeVisible()
+
+  // Still there after a reload, so it was stored and not just shown.
+  await page.reload()
+  await expect(mark).toBeVisible()
+
+  const pinned = page.getByRole('checkbox', { name: title })
+  const control = page.getByRole('checkbox', { name: controlTitle })
+  await pinned.click()
+  await expect(pinned).toBeChecked()
+  await control.click()
+  await expect(control).toBeChecked()
+
+  // Once the control todo is archived, the background service has also had its chance to archive the pinned one.
+  await expect(control).toHaveCount(0, { timeout: 60_000 })
+  await expect(pinned).toBeVisible()
+  await expect(pinned).toBeChecked()
+
+  await item.getByRole('button', { name: `Unpin ${title}`, exact: true }).click()
+  await expect(pinned).toHaveCount(0, { timeout: 60_000 })
+
+  const response = await request.get('/api/todos?archived=true')
+  expect(response.ok()).toBe(true)
+  const archived: { title: string }[] = await response.json()
+  expect(archived.map((t) => t.title)).toContain(title)
 })
