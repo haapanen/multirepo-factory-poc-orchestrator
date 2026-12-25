@@ -40,6 +40,25 @@ test('create, complete and delete a todo', async ({ page, title }) => {
   await expect(page.getByText(title)).toHaveCount(0)
 })
 
+test('a due date is stored, and overdue only while the todo is open', async ({ page, title }) => {
+  await page.getByLabel('New todo').fill(title)
+  await page.getByLabel('Due date').fill('2020-01-01')
+  await page.getByRole('button', { name: 'Add', exact: true }).click()
+
+  // Exact, because "Overdue 2020-01-01" also contains "due 2020-01-01".
+  const item = page.getByRole('listitem').filter({ hasText: title })
+  const overdue = item.getByText('Overdue 2020-01-01', { exact: true })
+  await expect(overdue).toBeVisible()
+
+  // Still there after a reload, so it was stored and not just shown.
+  await page.reload()
+  await expect(overdue).toBeVisible()
+
+  await item.getByRole('checkbox', { name: title }).click()
+  await expect(item.getByText('Due 2020-01-01', { exact: true })).toBeVisible()
+  await expect(overdue).toHaveCount(0)
+})
+
 test('a completed todo is archived and can be reopened', async ({ page, request, title }) => {
   const created = await request.post('/api/todos', { data: { title } })
   expect(created.status()).toBe(201)
