@@ -102,7 +102,7 @@ func (f *factory) followPR(ctx context.Context, repo *RepoRun) error {
 
 	last := -1
 	for i, c := range pr.Commits {
-		if c.OID == repo.Commit {
+		if c.OID == repo.pushed() {
 			last = i
 		}
 	}
@@ -113,7 +113,7 @@ func (f *factory) followPR(ctx context.Context, repo *RepoRun) error {
 			changed = true
 		}
 	}
-	repo.Outcome.Changed = changed
+	repo.Outcome.Changed = repo.Outcome.Changed || changed
 	for _, r := range pr.Reviews {
 		if r.State == "CHANGES_REQUESTED" && !repo.Outcome.ChangesRequested {
 			// Anyone can review a public pull request.

@@ -126,8 +126,8 @@ service must be cloned.
 - At most two test stacks of the factory run at once, over all issues and terminals. One uses 1.7 GB of memory at its
   peak and two use 2.7 GB, with every image built from source. The limits are `parallelIssues` and `parallelStacks` in
   `tools/devtool`.
-- Each issue is tested against main, not against the pull requests of other issues. If two change the same code, merge
-  one, and expect to resolve conflicts in the other.
+- Each issue is tested against main, not against the pull requests of other issues. When you merge one, the others are
+  updated as described below.
 
 `watch` tries again by itself after a failure that may pass, such as no network. It stops and labels the issue when
 agents fail three times in a row or reach their spending limit.
@@ -135,6 +135,20 @@ agents fail three times in a row or reach their spending limit.
 `status` shows the cost, the time worked and the retries of each issue. It also counts how many pull requests were
 merged as they were, changed by someone after the factory opened them, or closed without merging. Those numbers are
 in `run.json`, so deleting `.devtool/factory/<issue>` loses them.
+
+### When main changes
+
+While its pull requests are open, the factory compares them with main of every repository. When main has changed, it
+merges main into the branches, tests every merge step again, has the whole reviewed again, and only then pushes.
+
+- Conflicts go to the agent that wrote the change, and so does a merge without conflicts whose `./check` fails. The pull
+  request then lists the commits to look at, and the issue gets a comment. If the agent cannot do it, the issue gets the
+  label `factory:blocked`: resolve it in the pull request, push, and remove the label.
+- `watch` waits until main has been quiet for five minutes (`settleTime`). Merging the pull requests of one issue in
+  order does not start an update of that issue.
+- What people push to the pull requests is kept. The factory stops if one of its worktrees has changes that were not
+  pushed.
+- Each update costs a review, and more when an agent has to help. Nothing is updated when the issue was closed or edited.
 
 ### What agents can do
 
