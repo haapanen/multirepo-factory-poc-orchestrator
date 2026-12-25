@@ -17,11 +17,17 @@ class Workspace
 
     private readonly Dictionary<string, ServiceSource> _sources;
 
+    /// <summary>Name of a temporary stack, set by devtool. Null for the stack a developer runs with `up`.</summary>
+    public string? Stack { get; } = Environment.GetEnvironmentVariable("DEVTOOL_STACK");
+
     public Workspace(string root)
     {
         var services = Read<ServicesFile>(Path.Combine(root, "services.json"));
         var statePath = Path.Combine(root, ".devtool", "state.json");
         var state = File.Exists(statePath) ? Read<StateFile>(statePath).Services : [];
+
+        // Moves every fixed port, so a temporary stack can run next to another one.
+        var portOffset = int.Parse(Environment.GetEnvironmentVariable("DEVTOOL_PORT_OFFSET") ?? "0");
 
         _sources = services.Services.ToDictionary(s => s.Name, s =>
         {
@@ -30,7 +36,7 @@ class Workspace
             if (path is not null && !Directory.Exists(path))
                 throw new DirectoryNotFoundException(
                     $"'{s.Name}' is set to run from {path}, which does not exist. Run ./devtool to pick another source.");
-            return new ServiceSource(s.Image, choice?.Tag ?? "latest", path, s.Port);
+            return new ServiceSource(s.Image, choice?.Tag ?? "latest", path, s.Port + portOffset);
         });
     }
 

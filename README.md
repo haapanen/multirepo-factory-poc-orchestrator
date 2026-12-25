@@ -68,12 +68,23 @@ To build one yourself, for example before anything is published:
 ### Tests
 
 ```bash
-./check       # devtool's tests, and whether the AppHost builds
-./e2e/run     # end-to-end tests against the running stack; also takes BASE_URL
+./check                                         # devtool's tests, and whether the AppHost builds
+./devtool verify                                # end-to-end tests of what is on main everywhere
+./devtool verify api=hotfix                     # a worktree of the API, the rest from main
+./devtool verify api=container:pr-12 frontend=local
+./e2e/run                                       # the same tests against the stack from `up`
 ```
 
-The end-to-end tests run in the Playwright Docker image, which is about 2 GB the first time. They remove the
-todos they create. Each service repository has its own `./check`.
+`verify` starts a temporary stack with its own ports and an empty database, tests it and removes it. It takes
+about a minute and a half, does not touch the stack from `up`, and can run several times at once; each needs
+about 1.5 GB of memory. Services you do not name run the newest image from the registry, whatever `use` says.
+Checkouts are built into an image first, uncommitted changes included.
+
+Logs of every service, and browser traces of failed tests, are kept in `.devtool/verify`. Delete them whenever
+you like.
+
+The tests run in the Playwright Docker image, which is about 2 GB the first time. Each service repository also
+has its own `./check`.
 
 ## How it works
 
@@ -81,11 +92,16 @@ todos they create. Each service repository has its own `./check`.
 - `.devtool/state.json` holds your own choices and is not committed.
 - `AppHost/` reads both files. For each service it adds either `dotnet watch` on the project or a container to Aspire,
   under the same name and with the same configuration.
+- `services.json` also says how to test the system: the command, and the service whose address it gets.
+- `verify` starts the AppHost from a temporary copy of this repository, because Aspire runs only one instance
+  per path. `DEVTOOL_STACK` and `DEVTOOL_PORT_OFFSET` tell the AppHost to move its ports and to keep the
+  database in memory.
 - `tools/devtool/` is the CLI. It edits the state file and restarts the AppHost when that file changes.
 
 You can also start the AppHost from an IDE. It uses the same choices, but does not restart on a switch.
 
-To add a service, add it to `services.json` and describe how to run it in `AppHost/Program.cs`.
+To add a service, add it to `services.json` and describe how to run it in `AppHost/Program.cs`. If it has a
+port, it must answer on `/health`.
 
 ## Good to know
 

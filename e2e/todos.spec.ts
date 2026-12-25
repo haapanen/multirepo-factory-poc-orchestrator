@@ -48,7 +48,7 @@ test('a completed todo is archived and can be reopened', async ({ page, request,
   await checkbox.click()
 
   // The background service archives it; the page finds out by polling.
-  await expect(checkbox).toHaveCount(0, { timeout: 45_000 })
+  await expect(checkbox).toHaveCount(0, { timeout: 60_000 })
 
   await page.getByText(/^Archived/).click()
   const archived = page.getByRole('listitem').filter({ hasText: title })

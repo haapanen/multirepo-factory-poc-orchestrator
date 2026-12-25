@@ -32,6 +32,17 @@ type stateFile struct {
 type Workspace struct {
 	Root     string
 	Services []Service
+	E2E      E2E
+
+	// Set for a temporary stack, which can run next to the one from `up`.
+	Stack      string
+	PortOffset int
+}
+
+// E2E is how to test the running system. The command gets the address of Service in BASE_URL.
+type E2E struct {
+	Command string `json:"command"` // relative to the orchestrator
+	Service string `json:"service"`
 }
 
 const defaultTag = "latest"
@@ -45,11 +56,14 @@ func openWorkspace() (*Workspace, error) {
 	if err != nil {
 		return nil, err
 	}
-	var file struct{ Services []Service }
+	var file struct {
+		Services []Service
+		E2E      E2E
+	}
 	if err := json.Unmarshal(data, &file); err != nil {
 		return nil, fmt.Errorf("services.json: %w", err)
 	}
-	return &Workspace{Root: root, Services: file.Services}, nil
+	return &Workspace{Root: root, Services: file.Services, E2E: file.E2E}, nil
 }
 
 func (w *Workspace) service(name string) (Service, error) {

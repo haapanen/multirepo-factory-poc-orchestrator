@@ -23,16 +23,10 @@ jobs:
           cache-dependency-path: tools/devtool/go.sum
       - run: ./check
       # The whole system, from the images currently published from each main branch.
-      - name: Start the stack
-        run: |
-          ./devtool up > up.log 2>&1 &
-          timeout 300 bash -c 'until curl -fsS localhost:5200/health && curl -fsS localhost:5200/api/info; do sleep 2; done'
-      - run: ./e2e/run
-      - name: Stack log
-        if: failure()
-        run: cat up.log
+      - run: ./devtool verify
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: playwright-report
-          path: e2e/playwright-report
+          name: verify-logs
+          path: .devtool/verify
+          include-hidden-files: true
