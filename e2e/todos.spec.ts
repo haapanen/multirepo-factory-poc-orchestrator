@@ -137,7 +137,7 @@ test('a pinned todo is not archived until it is unpinned', async ({ page, reques
 })
 
 test('a todo is assigned to a new person and unassigned', async ({ page, request, title, personName }) => {
-  const created = await request.post('/api/todos', { data: { title } })
+  const created = await request.post('/api/todos', { data: { text: title } })
   expect(created.status()).toBe(201)
   const { id }: { id: number } = await created.json()
 
