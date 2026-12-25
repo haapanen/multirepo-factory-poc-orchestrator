@@ -2,14 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -19,8 +22,10 @@ import (
 )
 
 const (
-	startTimeout = 5 * time.Minute
-	e2eTimeout   = 10 * time.Minute
+	// Starting normally takes 20 to 40 seconds.
+	startTimeout  = 90 * time.Second
+	startAttempts = 2
+	e2eTimeout    = 10 * time.Minute
 	// Normally a few seconds.
 	removalTimeout = time.Minute
 
@@ -47,7 +52,7 @@ func verifyCommand(w *Workspace) *cobra.Command {
 			}
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 			defer stop()
-			return w.verify(ctx, sources, w.Root)
+			return w.verify(ctx, sources, w.Root, os.Stdout)
 		},
 	}
 }
@@ -79,9 +84,19 @@ func (w *Workspace) parseSources(args []string) (map[string]Source, error) {
 	return sources, nil
 }
 
+// verifyFailure means the system as given did not pass, or could not be tested. Dir holds the logs. Other errors,
+// such as Docker not running, say nothing about the system.
+type verifyFailure struct {
+	Dir string
+	err error
+}
+
+func (f *verifyFailure) Error() string { return f.err.Error() }
+func (f *verifyFailure) Unwrap() error { return f.err }
+
 // verify runs the end-to-end tests on a temporary stack made of the given sources. The tests and the AppHost
-// come from orchestrator, which is this checkout or a worktree of it.
-func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orchestrator string) (err error) {
+// come from orchestrator, which is this checkout or a copy or worktree of it.
+func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orchestrator string, out io.Writer) (err error) {
 	target, err := w.service(w.E2E.Service)
 	if err != nil {
 		return fmt.Errorf("services.json, e2e: %w", err)
@@ -96,19 +111,19 @@ func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orche
 		return err
 	}
 	name := "verify-" + filepath.Base(dir)
-	fmt.Println(titleStyle.Render("Verifying"))
+	fmt.Fprintln(out, titleStyle.Render("Verifying"))
 	for _, s := range w.Services {
-		fmt.Printf("  %-20s %s\n", s.Name, sources[s.Name].Name)
+		fmt.Fprintf(out, "  %-20s %s\n", s.Name, sources[s.Name].Name)
 	}
 	defer func() {
 		if ctx.Err() != nil {
 			err = errStopped
 		}
 		if err != nil {
-			err = fmt.Errorf("%w\nLogs: %s", err, dir)
+			fmt.Fprintf(out, "Logs: %s\n", dir)
 			return
 		}
-		fmt.Printf("Passed in %s. Logs: %s\n", time.Since(started).Round(time.Second), dir)
+		fmt.Fprintf(out, "Passed in %s. Logs: %s\n", time.Since(started).Round(time.Second), dir)
 	}()
 
 	// The stack runs from a copy of the orchestrator. Aspire allows one running instance per AppHost path,
@@ -124,8 +139,8 @@ func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orche
 	}
 
 	defer w.removeImages(name)
-	fmt.Println("Preparing images...")
-	if err := w.prepareImages(ctx, sources, name, dir); err != nil {
+	fmt.Fprintln(out, "Preparing images...")
+	if err := w.prepareImages(ctx, sources, name, dir, out); err != nil {
 		return err
 	}
 	choices := map[string]Choice{}
@@ -143,32 +158,68 @@ func (w *Workspace) verify(ctx context.Context, sources map[string]Source, orche
 	defer release()
 	stack.PortOffset = offset
 
+	// Docker Desktop sometimes publishes a port that never accepts connections. Aspire then waits forever for a
+	// healthy service, and only a new stack helps.
+	for attempt := 1; ; attempt++ {
+		started, err := stack.tryStack(ctx, target, dir, out)
+		if err == nil || started || attempt == startAttempts || ctx.Err() != nil {
+			return err
+		}
+		fmt.Fprintln(out, warnStyle.Render(fmt.Sprintf("The stack did not start: %v. Trying again.", err)))
+		logs := filepath.Join(dir, fmt.Sprintf("failed-start-%d", attempt))
+		if err := moveLogs(dir, logs); err != nil {
+			return err
+		}
+	}
+}
+
+// tryStack starts the stack, tests it and removes it. started is false when it never became healthy.
+func (w *Workspace) tryStack(ctx context.Context, target Service, dir string, out io.Writer) (started bool, err error) {
 	stackLog, err := os.Create(filepath.Join(dir, "stack.log"))
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer stackLog.Close()
 
-	fmt.Println("Starting the stack...")
-	cmd, exited, err := stack.startAppHost(os.Environ(), stackLog)
+	fmt.Fprintln(out, "Starting the stack...")
+	cmd, exited, err := w.startAppHost(os.Environ(), stackLog)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer func() {
-		fmt.Println("Removing the stack...")
-		stack.saveLogs(dir)
-		networks := stack.networks()
+		fmt.Fprintln(out, "Removing the stack...")
+		w.saveLogs(dir)
+		networks := w.networks()
 		stopAppHost(cmd, exited)
-		if e := stack.awaitRemoval(networks); e != nil {
+		if e := w.awaitRemoval(networks); e != nil {
 			err = errors.Join(err, e)
 		}
 	}()
-	if err := stack.waitHealthy(ctx, exited); err != nil {
+	if err := w.waitHealthy(ctx, exited); err != nil {
+		return false, &verifyFailure{dir, err}
+	}
+	fmt.Fprintln(out, "Running the end-to-end tests...")
+	return true, w.runE2E(ctx, target, dir, out)
+}
+
+// moveLogs keeps the logs of a failed start apart from those of the next attempt.
+func moveLogs(dir, to string) error {
+	if err := os.MkdirAll(to, 0o755); err != nil {
 		return err
 	}
-
-	fmt.Println("Running the end-to-end tests...")
-	return stack.runE2E(ctx, target, dir)
+	logs, err := filepath.Glob(filepath.Join(dir, "*.log"))
+	if err != nil {
+		return err
+	}
+	for _, path := range logs {
+		if strings.HasPrefix(filepath.Base(path), "image-") {
+			continue
+		}
+		if err := os.Rename(path, filepath.Join(to, filepath.Base(path))); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // newRunDir creates .devtool/verify/<time>-<random>. The name also identifies the stack.
@@ -187,53 +238,79 @@ func (w *Workspace) newRunDir() (string, error) {
 // copyCheckout copies the files git knows or would add, so uncommitted changes are included and build
 // output is not.
 func copyCheckout(ctx context.Context, from, to string) error {
+	if _, err := os.Stat(filepath.Join(from, ".git")); errors.Is(err, os.ErrNotExist) {
+		return copyFiles(from, to, func(string) bool { return true }) // written out from a commit
+	}
 	out, err := exec.CommandContext(ctx, "git", "-C", from, "ls-files", "-z", "--cached", "--others", "--exclude-standard").Output()
 	if err != nil {
 		return err
 	}
 	for _, name := range strings.Split(strings.TrimRight(string(out), "\x00"), "\x00") {
-		info, err := os.Lstat(filepath.Join(from, name)) // a link could point anywhere, so links are left out
+		info, err := os.Lstat(filepath.Join(from, name))
 		if errors.Is(err, os.ErrNotExist) {
 			continue // deleted, but not committed yet
 		}
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() {
-			continue
-		}
-		data, err := os.ReadFile(filepath.Join(from, name))
-		if err != nil {
-			return err
-		}
-		target := filepath.Join(to, name)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return err
-		}
-		if err := os.WriteFile(target, data, info.Mode().Perm()); err != nil {
+		if err := copyFile(from, to, name, info); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+// copyFiles copies the files in a directory whose name is wanted.
+func copyFiles(from, to string, want func(name string) bool) error {
+	return filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
+		if err != nil || entry.IsDir() || !want(entry.Name()) {
+			return err
+		}
+		name, err := filepath.Rel(from, path)
+		if err != nil {
+			return err
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		return copyFile(from, to, name, info)
+	})
+}
+
+// copyFile leaves out anything but regular files: a link could point anywhere.
+func copyFile(from, to, name string, info fs.FileInfo) error {
+	if !info.Mode().IsRegular() {
+		return nil
+	}
+	data, err := os.ReadFile(filepath.Join(from, name))
+	if err != nil {
+		return err
+	}
+	target := filepath.Join(to, name)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(target, data, info.Mode().Perm())
+}
+
 // prepareImages gives every service an image with the given tag, all at the same time.
-func (w *Workspace) prepareImages(ctx context.Context, sources map[string]Source, tag, dir string) error {
+func (w *Workspace) prepareImages(ctx context.Context, sources map[string]Source, tag, dir string, out io.Writer) error {
 	errs := make([]error, len(w.Services))
 	var wg sync.WaitGroup
 	for i, s := range w.Services {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			errs[i] = w.prepareImage(ctx, s, sources[s.Name].Choice, s.Image+":"+tag, filepath.Join(dir, "image-"+s.Name+".log"))
+			errs[i] = w.prepareImage(ctx, s, sources[s.Name].Choice, s.Image+":"+tag, dir, out)
 		}()
 	}
 	wg.Wait()
 	return errors.Join(errs...)
 }
 
-func (w *Workspace) prepareImage(ctx context.Context, s Service, choice Choice, target, logPath string) error {
-	log, err := os.Create(logPath)
+func (w *Workspace) prepareImage(ctx context.Context, s Service, choice Choice, target, dir string, out io.Writer) error {
+	log, err := os.Create(filepath.Join(dir, "image-"+s.Name+".log"))
 	if err != nil {
 		return err
 	}
@@ -246,7 +323,7 @@ func (w *Workspace) prepareImage(ctx context.Context, s Service, choice Choice, 
 
 	if choice.Path != "" {
 		if err := docker("build", "--progress=plain", "-t", target, w.abs(choice.Path)); err != nil {
-			return fmt.Errorf("building %s failed: %w", s.Name, err)
+			return &verifyFailure{dir, fmt.Errorf("building %s failed: %w", s.Name, err)}
 		}
 		return nil
 	}
@@ -271,7 +348,7 @@ func (w *Workspace) prepareImage(ctx context.Context, s Service, choice Choice, 
 	if docker("tag", image, target) != nil {
 		return fmt.Errorf("%s was not found, in the registry or locally", image)
 	}
-	fmt.Println(warnStyle.Render(fmt.Sprintf("  %s is not in the registry, or it cannot be reached; using the local copy", image)))
+	fmt.Fprintln(out, warnStyle.Render(fmt.Sprintf("  %s is not in the registry, or it cannot be reached; using the local copy", image)))
 	return nil
 }
 
@@ -360,7 +437,51 @@ func healthy(client *http.Client, url string) bool {
 	return response.StatusCode == http.StatusOK
 }
 
-func (w *Workspace) runE2E(ctx context.Context, target Service, dir string) error {
+// endpoint returns the network of the stack, and the address of a service inside it.
+func (w *Workspace) endpoint(service string) (network, url string, err error) {
+	out, err := exec.Command("docker", "ps", "-q", "--filter", "label=devtool.stack="+w.Stack, "--filter", "label=devtool.service="+service).Output()
+	id := strings.TrimSpace(string(out))
+	if err != nil || id == "" {
+		return "", "", fmt.Errorf("the container of %s was not found", service)
+	}
+	out, err = exec.Command("docker", "inspect", "-f", "{{json .NetworkSettings}}", id).Output()
+	if err != nil {
+		return "", "", fmt.Errorf("inspecting %s: %w", service, err)
+	}
+	return parseEndpoint(out, service)
+}
+
+func parseEndpoint(networkSettings []byte, service string) (network, url string, err error) {
+	var settings struct {
+		Networks map[string]struct{ Aliases []string }
+		Ports    map[string][]struct{ HostPort string }
+	}
+	if err := json.Unmarshal(networkSettings, &settings); err != nil {
+		return "", "", err
+	}
+	for name, n := range settings.Networks {
+		if slices.Contains(n.Aliases, service) {
+			network = name
+		}
+	}
+	for port, published := range settings.Ports {
+		if number, ok := strings.CutSuffix(port, "/tcp"); ok && len(published) > 0 {
+			url = "http://" + service + ":" + number
+		}
+	}
+	if network == "" || url == "" {
+		return "", "", fmt.Errorf("%s has no address inside the stack", service)
+	}
+	return network, url, nil
+}
+
+// runE2E runs the tests inside the stack's own network. Going through published ports instead is unreliable with
+// Docker Desktop, where every request passes through Windows.
+func (w *Workspace) runE2E(ctx context.Context, target Service, dir string, out io.Writer) error {
+	network, url, err := w.endpoint(target.Name)
+	if err != nil {
+		return err
+	}
 	log, err := os.Create(filepath.Join(dir, "e2e.log"))
 	if err != nil {
 		return err
@@ -371,15 +492,14 @@ func (w *Workspace) runE2E(ctx context.Context, target Service, dir string) erro
 
 	cmd := exec.CommandContext(ctx, filepath.Join(w.Root, w.E2E.Command))
 	cmd.Dir = w.Root
-	cmd.Env = append(os.Environ(),
-		fmt.Sprintf("BASE_URL=http://localhost:%d", target.Port+w.PortOffset),
-		"E2E_OUTPUT="+dir)
-	cmd.Stdout, cmd.Stderr = io.MultiWriter(os.Stdout, log), io.MultiWriter(os.Stderr, log)
+	cmd.Env = append(os.Environ(), "BASE_URL="+url, "E2E_NETWORK="+network, "E2E_OUTPUT="+dir)
+	output := io.MultiWriter(out, log)
+	cmd.Stdout, cmd.Stderr = output, output
 	// Interrupt instead of kill, so the command can clean up after itself.
 	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
 	cmd.WaitDelay = 10 * time.Second
 	if err := cmd.Run(); err != nil {
-		return fmt.Errorf("the end-to-end tests failed: %w", err)
+		return &verifyFailure{dir, fmt.Errorf("the end-to-end tests failed: %w", err)}
 	}
 	return nil
 }

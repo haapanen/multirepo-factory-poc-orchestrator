@@ -5,11 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -34,7 +36,10 @@ type world struct {
 	edits  map[string][]func(dir string) // what the agent does in a repository, one per attempt
 	jobs   []agentJob
 	checks map[string][]error
-	verify error
+	verify func(step string, sources map[string]Source) error // step: the services from a worktree, and "tests"
+	found  map[string][][]Finding                             // answers of the cause and review agents
+	steps  []string
+	mu     sync.Mutex
 }
 
 func newWorld(t *testing.T) *world {
@@ -74,7 +79,7 @@ func newWorld(t *testing.T) *world {
 
 	x := &world{t: t, w: w, clock: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), title: "Add due dates!",
 		labels: map[string]time.Time{}, prs: map[string]string{}, bodies: map[string]string{},
-		writer: map[string]bool{"owner": true}, checks: map[string][]error{},
+		writer: map[string]bool{"owner": true}, checks: map[string][]error{}, found: map[string][][]Finding{},
 		plan: Plan{Summary: "s", Tests: "test it", Tasks: []Task{{"api", "field", "optional"}, {"web", "input", "api has it"}}},
 		edits: map[string][]func(string){
 			"api":       {func(d string) { put(t, d, "due.cs", "x") }},
@@ -96,7 +101,29 @@ func (x *world) open() {
 	release()
 	f.gh, f.agent = x.gh, x.agent
 	f.check = func(_ context.Context, r *RepoRun) (string, error) { return "check output", pop(x.checks, r.Name) }
-	f.verify = func(context.Context, map[string]Source, string) error { return x.verify }
+	f.verify = func(_ context.Context, sources map[string]Source, orchestrator string, _ io.Writer) error {
+		x.mu.Lock()
+		defer x.mu.Unlock()
+		if _, err := os.Stat(filepath.Join(orchestrator, "e2e/a.spec.ts")); err != nil {
+			return err
+		}
+		var names []string
+		for name, s := range sources {
+			if s.Choice.Path != "" {
+				names = append(names, name)
+			}
+		}
+		slices.Sort(names)
+		if strings.Contains(orchestrator, "-factory-") {
+			names = append(names, "tests")
+		}
+		name := strings.Join(names, "+")
+		x.steps = append(x.steps, name)
+		if x.verify == nil {
+			return nil
+		}
+		return x.verify(name, sources)
+	}
 	x.f = f
 }
 
@@ -201,6 +228,13 @@ func (x *world) gh(_ context.Context, stdin string, args ...string) (string, err
 
 func (x *world) agent(_ context.Context, job agentJob) (agentResult, error) {
 	x.jobs = append(x.jobs, job)
+	if out, ok := job.Out.(*findings); ok {
+		if answers := x.found[job.Name]; len(answers) > 0 {
+			out.Findings = answers[0]
+			x.found[job.Name] = answers[1:]
+		}
+		return agentResult{CostUSD: 1}, nil
+	}
 	if job.ReadOnly {
 		*job.Out.(*Plan) = x.plan
 		return agentResult{CostUSD: 1}, nil
@@ -399,9 +433,9 @@ func TestOtherFailuresAreNotBlamedOnTheAgent(t *testing.T) {
 
 func TestNothingIsPublishedWhenTheSystemFails(t *testing.T) {
 	x := newWorld(t)
-	x.verify = errors.New("the end-to-end tests failed")
+	x.verify = func(string, map[string]Source) error { return failure }
 	x.approve()
-	x.fails("did not pass")
+	x.fails("no cause was found")
 	if len(x.prs) != 0 {
 		t.Error("pull requests were opened")
 	}
@@ -520,4 +554,155 @@ func TestCheckSandbox(t *testing.T) {
 			t.Errorf("%s: allowed = %v, want %v\n%s", script, err == nil, allowed, out)
 		}
 	}
+}
+
+var failure = &verifyFailure{err: errors.New("the end-to-end tests failed")}
+
+func (x *world) names() []string {
+	var names []string
+	for _, j := range x.jobs {
+		names = append(names, j.Name)
+	}
+	return names
+}
+
+func (x *world) wantJobs(want ...string) {
+	x.t.Helper()
+	if got := x.names(); !slices.Equal(got, want) {
+		x.t.Errorf("got agents %v, want %v", got, want)
+	}
+}
+
+func TestEveryMergeStepIsTested(t *testing.T) {
+	x := newWorld(t)
+	x.approve()
+	x.run(stageMerge)
+	slices.Sort(x.steps) // two run at the same time
+	if want := []string{"api", "api+web", "api+web+tests"}; !slices.Equal(x.steps, want) {
+		t.Errorf("tested %v, want %v", x.steps, want)
+	}
+	x.wantJobs("plan", "api", "web", systemTests, "review")
+}
+
+func TestAFailureThatDoesNotRepeatIsIgnored(t *testing.T) {
+	x := newWorld(t)
+	first := true
+	x.verify = func(name string, _ map[string]Source) error {
+		if name == "api" && first {
+			first = false
+			return failure
+		}
+		return nil
+	}
+	x.approve()
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "review")
+}
+
+func TestABrokenMergeStepIsSentBackAndTestedAgain(t *testing.T) {
+	x := newWorld(t)
+	x.verify = func(_ string, sources map[string]Source) error {
+		if _, err := os.Stat(filepath.Join(sources["api"].Choice.Path, "compatible")); err != nil {
+			return failure
+		}
+		return nil
+	}
+	x.edits["api"] = append(x.edits["api"], func(d string) { put(t, d, "compatible", "x") })
+	x.found["cause"] = [][]Finding{{{Repo: "api", Problem: "the old web still sends title"}}}
+	x.approve()
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "cause", "api", "review")
+	if len(x.steps) != 7 {
+		t.Errorf("want three steps, one repeated, and three after the fix, got %v", x.steps)
+	}
+	fix := x.jobs[5]
+	if fix.Session != "s-api" || !strings.Contains(fix.Prompt, "the old web still sends title") {
+		t.Errorf("the fix should continue the session with the finding, got %q", fix.Session)
+	}
+	if n, _ := gitOutput(context.Background(), x.f.run.Repos[0].Worktree, "rev-list", "--count", "origin/main..HEAD"); n != "2" {
+		t.Errorf("got %s commits, want 2", n)
+	}
+}
+
+func TestReviewFindings(t *testing.T) {
+	x := newWorld(t)
+	x.edits["web"] = append(x.edits["web"], func(d string) { put(t, d, "fixed", "x") })
+	x.found["review"] = [][]Finding{
+		{{Repo: "web", Severity: severityBlocking, File: "due.ts", Problem: "sends an empty string"}},
+		{{Repo: "api", Severity: severityNote, Problem: "the column has no index"}},
+	}
+	x.approve()
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "review", "web", "review")
+	if len(x.steps) != 6 {
+		t.Errorf("a fix should be tested again, got %v", x.steps)
+	}
+	if body := x.bodies[x.f.run.Repos[0].PR]; !strings.Contains(body, "the column has no index") {
+		t.Error("notes belong in the pull request")
+	}
+	if body := x.bodies[x.f.run.Repos[1].PR]; strings.Contains(body, "Notes from the review") {
+		t.Error("a note about api does not belong in the pull request of web")
+	}
+}
+
+func TestAnAgentCanDisagreeWithAFinding(t *testing.T) {
+	x := newWorld(t)
+	x.found["review"] = [][]Finding{{{Repo: "web", Severity: severityBlocking, Problem: "wrong"}}}
+	x.approve()
+	x.run(stageMerge)
+	x.wantJobs("plan", "api", "web", systemTests, "review", "web", "review")
+	if last := x.jobs[len(x.jobs)-1]; !strings.Contains(last.Prompt, "answered, without changing anything: Because.") {
+		t.Error("the reviewer should see the answer")
+	}
+}
+
+func TestBlockedAfterThreeRounds(t *testing.T) {
+	x := newWorld(t)
+	for range maxRounds + 1 {
+		x.found["review"] = append(x.found["review"], []Finding{{Repo: "web", Severity: severityBlocking, Problem: "still wrong"}})
+	}
+	x.approve()
+	x.fails("also after 3 rounds")
+	if len(x.prs) != 0 {
+		t.Error("pull requests were opened")
+	}
+	x.run(stageMerge)
+}
+
+func TestAFindingOutsideThePlanNeedsAPerson(t *testing.T) {
+	x := newWorld(t)
+	x.plan.Tasks = x.plan.Tasks[:1]
+	x.found["review"] = [][]Finding{{{Repo: "web", Severity: severityBlocking, Problem: "breaks"}}}
+	x.approve()
+	x.fails("not in the plan")
+}
+
+func TestWithoutNewSystemTests(t *testing.T) {
+	x := newWorld(t)
+	x.plan.Tests = ""
+	x.approve()
+	x.run(stageMerge)
+	if len(x.steps) != 2 || len(x.prs) != 2 {
+		t.Errorf("got steps %v and %d pull requests", x.steps, len(x.prs))
+	}
+}
+
+func TestDoesNotRemoveAWorktreeThatIsInUse(t *testing.T) {
+	x := newWorld(t)
+	x.approve()
+	x.run(stageMerge)
+	for url := range x.prs {
+		x.prs[url] = "MERGED"
+	}
+	if err := x.w.writeState(map[string]Choice{"api": {Path: "../api-factory-7"}}); err != nil {
+		t.Fatal(err)
+	}
+	x.fails("your stack is set to run api from")
+	if !isDir(x.w.abs("../api-factory-7")) || x.closed {
+		t.Fatal("something was cleaned up")
+	}
+	if err := x.w.writeState(map[string]Choice{}); err != nil {
+		t.Fatal(err)
+	}
+	x.run(stageDone)
 }
