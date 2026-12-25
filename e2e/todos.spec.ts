@@ -26,8 +26,8 @@ async function removeByTitle(request: APIRequestContext, title: string) {
   for (const archived of [false, true]) {
     const response = await request.get(`/api/todos?archived=${archived}`)
     if (!response.ok()) continue
-    const todos: { id: number; title: string }[] = await response.json()
-    for (const todo of todos.filter((t) => t.title === title)) await request.delete(`/api/todos/${todo.id}`)
+    const todos: { id: number; text: string }[] = await response.json()
+    for (const todo of todos.filter((t) => t.text === title)) await request.delete(`/api/todos/${todo.id}`)
   }
 }
 
@@ -104,8 +104,9 @@ test('a todo with a due date is shown on that day in the calendar', async ({ pag
 })
 
 test('a completed todo is archived and can be reopened', async ({ page, request, title }) => {
-  const created = await request.post('/api/todos', { data: { title } })
+  const created = await request.post('/api/todos', { data: { text: title } })
   expect(created.status()).toBe(201)
+  expect((await created.json()).text).toBe(title)
 
   const checkbox = page.getByRole('checkbox', { name: title })
   await checkbox.click()
@@ -125,7 +126,7 @@ test('a pinned todo is not archived until it is unpinned', async ({ page, reques
 
   // The pinned todo is created and completed first, so it is due for archiving no later than the control todo.
   for (const name of [title, controlTitle]) {
-    const created = await request.post('/api/todos', { data: { title: name } })
+    const created = await request.post('/api/todos', { data: { text: name } })
     expect(created.status()).toBe(201)
   }
 
@@ -156,12 +157,12 @@ test('a pinned todo is not archived until it is unpinned', async ({ page, reques
 
   const response = await request.get('/api/todos?archived=true')
   expect(response.ok()).toBe(true)
-  const archived: { title: string }[] = await response.json()
-  expect(archived.map((t) => t.title)).toContain(title)
+  const archived: { text: string }[] = await response.json()
+  expect(archived.map((t) => t.text)).toContain(title)
 })
 
 test('a todo is assigned to a new person and unassigned', async ({ page, request, title, personName }) => {
-  const created = await request.post('/api/todos', { data: { title } })
+  const created = await request.post('/api/todos', { data: { text: title } })
   expect(created.status()).toBe(201)
   const { id }: { id: number } = await created.json()
 
